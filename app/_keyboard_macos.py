@@ -59,6 +59,8 @@ def send(request):
                             '(System Settings > Privacy & Security > Accessibility). No shortcut was sent.')
     if cg.CGEventSourceFlagsState(HID_STATE) & HELD:
         raise KeyboardError('keyboard_keys_pressed', 'Release the keyboard modifiers before retrying the shortcut.')
+    if request.get('check_only'):
+        return
     # Events go to the client process, never to whichever app is in front, so the foreground
     # is not required. The caller verified the addressed 1C window through the testing protocol.
     flags = sum(MODIFIERS[k] for k in request['keys'][:-1])

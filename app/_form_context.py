@@ -4,6 +4,8 @@ import time
 import _snapshots as snapshots
 import _form_details
 import _context_changes
+import _form_observation as observation
+import _snapshot_delivery as delivery
 
 
 def interaction(S, c, form, elements, before):
@@ -15,15 +17,8 @@ def interaction(S, c, form, elements, before):
             error=result.get('error') or result.get('message') or 'The property could not be read.'))
 
     def read(obj, prop, fn, field, valid):
-        try:
-            result = fn(obj['key'], obj.get('handle'))
-        except S.tc1c.OperationError as exc:
-            result = exc.result()
-        value = result.get(field)
-        if result.get('ok') and valid(value):
-            return value
-        error(obj, prop, result)
-        return None
+        value, _ = snapshots.property_value(S, obj, prop, fn, field, valid, out['errors'], catch_operation=True)
+        return value
 
     def related(obj, prop, fn, field):
         items = read(obj, prop, fn, field, lambda v: isinstance(v, list))
@@ -131,8 +126,17 @@ def filter_result(S, result, root_key, visible_only, include_commands):
     # Errors remain visible: filtering the output must not turn an uncertain read into a complete one.
 
 
+@delivery.operation
 def run(S, key=None, save_as_snapshot=False, include_tables=False, max_rows=500,
-        root_key=None, visible_only=False, include_commands=True, result_mode='changes'):
+        root_key=None, visible_only=False, include_commands=True, result_mode='changes',
+        read_profile=None, properties=None, *, stateless=False):
+    arguments = dict(key=key, save_as_snapshot=save_as_snapshot, include_tables=include_tables,
+                     max_rows=max_rows, root_key=root_key, visible_only=visible_only,
+                     include_commands=include_commands, result_mode=result_mode,
+                     read_profile=read_profile, properties=properties)
+    invalid = observation.public_error('get_context', arguments)
+    if invalid:
+        return invalid
     start = time.perf_counter()
     c, error = S._need_ver('8.3.3')
     if error:
@@ -153,6 +157,14 @@ def run(S, key=None, save_as_snapshot=False, include_tables=False, max_rows=500,
             return error
     track = getattr(c, '_track', None)
     try:
+        if observation.scoped('get_context', arguments):
+            with S._refs.observation(c):
+                spec = observation.Spec.make(read_profile, properties, root_key, visible_only,
+                                             include_commands, include_tables, max_rows)
+                form, window = observation.form_and_window(S, c, key)
+                current, result = observation.prepare_capture(S, c, form, window, spec)
+                return _finish(S, c, form, current, result, save_as_snapshot, result_mode,
+                               dict(observation=current['spec'], address_mode=S._address_mode()), scoped=True, stateless=stateless)
         window = S._window(c)
         if not window.get('key'):
             return dict(ok=False, code='active_window_unavailable', error='The active form cannot be read.')
@@ -182,35 +194,64 @@ def run(S, key=None, save_as_snapshot=False, include_tables=False, max_rows=500,
         result = dict(ok=True, form={**form, 'modified': modified}, elements=rows,
                       **context, complete=not errors, errors=errors)
         if include_tables:
-            result['table_rows'] = list(current['tables'].values())
+            result['table_rows'] = [snapshots.table_rows.public(t) for t in current['tables'].values()]
         filter_result(S, result, root_key, visible_only, include_commands)
-        if S._address_mode() == 'id':
-            registry = S._refs.for_client(c)
-            if len(S._refs.context_pairs(result, registry)) > registry.limit:
-                raise S._refs.RefError('ref_limit_exceeded',
-                    'The form exceeds TC1C_REF_LIMIT; increase it to read the complete form. No snapshot was stored.')
-        if save_as_snapshot:
-            owner, generation, connection_id = snapshots.identity(S)
-            try:
-                saved = S._snapshot_storage().add(owner, generation, connection_id, form, current)
-                result.update(snapshot_id=saved['snapshot_id'], snapshot_complete=current['complete'])
-            except snapshots.Failure as exc:
-                result['snapshot_error'] = dict(code=exc.code, message=str(exc))
-        _form_details.enrich(S, c, result)
         signature = dict(root_key=root_key, visible_only=visible_only, include_commands=include_commands,
                          include_tables=include_tables, max_rows=max_rows,
                          form_details=_form_details.execution.SETTINGS.form_details,
                          address_mode=S._address_mode())
-        result = _context_changes.present(S, c, result, signature, result_mode)
+        result = _finish(S, c, form, current, result, save_as_snapshot, result_mode, signature, stateless=stateless)
         result['seconds'] = round(time.perf_counter() - start, 4)
         return result
     except snapshots.Failure as exc:
         code = exc.code.replace('snapshot_', 'context_')
         message = str(exc) if code != 'context_form_unavailable' else 'The form is no longer available. Find the form again.'
-        return dict(ok=False, code=code, error=message)
+        return dict(ok=False, code=code, error=message, **(delivery.effects() | exc.details))
     except S._refs.RefError as exc:
-        return dict(ok=False, code=exc.code, error=str(exc))
+        return dict(ok=False, code=exc.code, error=str(exc), **delivery.effects())
     except (OSError, RuntimeError) as exc:
         return dict(ok=False, code='context_read_failed', error=str(exc))
     finally:
         c._track = track
+
+
+def run_stateless(S, **args):
+    """Capture the same projection without a delivery transaction or baseline."""
+    if args.get('include_tables') or args.get('save_as_snapshot') or args.get('result_mode')!='full':
+        return dict(ok=False,code='invalid_arguments',error='Use full context without table capture or a saved snapshot.')
+    return run.__wrapped__(S, **args, stateless=True)
+
+
+def _finish(S, c, form, current, result, save_as_snapshot, mode, signature, *, scoped=False, stateless=False):
+    if not stateless and S._address_mode() == 'id':
+        registry = S._refs.for_client(c)
+        if len(S._refs.context_pairs(result, registry)) > registry.limit:
+            raise S._refs.RefError('ref_limit_exceeded',
+                'The form exceeds TC1C_REF_LIMIT; narrow the scope or increase it. No snapshot was stored.')
+    if save_as_snapshot and not stateless:
+        owner, generation, connection_id = snapshots.identity(S)
+        try:
+            saved = S._snapshot_storage().add(owner, generation, connection_id, form, current)
+            result.update(snapshot_id=saved['snapshot_id'], snapshot_complete=current['complete'])
+        except snapshots.Failure as exc:
+            result['snapshot_error'] = dict(code=exc.code, message=str(exc))
+    if not scoped:
+        schema = _form_details.enrich(S, c, result, structure=current['elements'].values(), verify_after=True)
+        signature = dict(signature, details_schema=schema or _form_details.NONE)
+    if stateless:
+        return result
+    # Save only the projected context, not a second full-form payload. Keep the
+    # statuses and structural anchors needed to interpret its stored properties.
+    metadata = {k: current[k] for k in ('structural_coverage', 'form_metadata', 'anchors', 'scoped', 'spec')
+                if k in current}
+    if not scoped:
+        metadata['details_schema'] = schema or _form_details.NONE
+    keys = {e['key'] for e in result['elements']}
+    metadata['status'] = {k: item['_status'] for k, item in current['elements'].items() if k in keys}
+    metadata['table_evidence']={k:t['_row_evidence'] for k,t in current.get('tables',{}).items() if '_row_evidence' in t}
+    anchors = metadata.setdefault('anchors', {})
+    for key in S._refs.context_pairs(result, S._refs.for_client(c)):
+        if key not in keys and key in current['elements']:
+            anchors[key] = {k: v for k, v in current['elements'][key].items()
+                            if k in ('key', 'handle', 'name', 'title', 'class', 'type', 'form_name')}
+    return _context_changes.present(S, c, result, signature, mode, metadata=metadata)

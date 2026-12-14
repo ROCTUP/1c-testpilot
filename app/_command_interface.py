@@ -333,3 +333,167 @@ def get(R, c, key, all_sections, section, search, limit, offset, refresh, timeou
             c._io_deadline = old_deadline
     except Failure as exc:
         return dict(ok=False, code=exc.code, error=str(exc), **exc.details)
+
+# The transient functions menu is distinct from the persistent current-section
+# panel. The latter must never be toggled by close_function_panel.
+def _strict_menu(scope,main):
+    import re
+    import _check_observation as O
+    import _ui_operations as U
+    version=scope.S._vt(scope.S._conn_ver(scope.c))
+    if version[:2]!=(8,3) and version[:3]!=(8,5,1):
+        U.fail('menu_state_unavailable','The command-interface layout is not confirmed on this platform.')
+    key=main['key']
+    ci=O.descriptor(scope.observation().native(G.GET_COMMAND_INTERFACE,key=key,middle=scope.S.RC),
+                    G.GET_COMMAND_INTERFACE,key)
+    if not ci or ci.get('class')!='CI' or ci['key']!=key+'.CI':
+        U.fail('menu_state_unavailable','The command-interface root is not confirmed.')
+    items=scope.structure(ci['key'])
+    if len(items)>MAX_ELEMENTS:
+        U.fail('menu_state_unavailable','The command-interface structure is too large.')
+    groups=[o for o in items if scope.S._collection_parent(o['key'])==ci['key']]
+    allowed={'SubSystems','SWINOpened','SWINCSC','SWINFavorites','SWINHistory','SWINFP'}
+    if any(o.get('class') not in allowed or o['key']!=ci['key']+'.'+o['class'] for o in groups):
+        U.fail('menu_state_unavailable','The command-interface layout is not recognized.')
+    if len(groups)!=len({o['key'] for o in groups}) or not any(o['class']=='SubSystems' for o in groups):
+        U.fail('menu_state_unavailable','The section panel is not confirmed.')
+    sections=[o for o in items if scope.S._collection_parent(o['key'])==ci['key']+'.SubSystems']
+    id_of={}
+    guid_pattern=r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
+    for obj in sections:
+        match=re.fullmatch(re.escape(ci['key']+'.SubSystems.CIButton[')+'('+guid_pattern+r')\]',obj['key'])
+        if obj.get('class')!='CIButton' or not match or match[1].lower() in id_of:
+            U.fail('menu_state_unavailable','Section descriptors do not match the supported layout.')
+        id_of[match[1].lower()]=obj
+    if not id_of:
+        U.fail('menu_state_unavailable','No verified section descriptors were returned.')
+    popup=next((o for o in groups if o['class']=='SWINFP'),None)
+    selected=None
+    descendants=[]
+    if popup:
+        descendants=[o for o in items if o['key'].startswith(popup['key']+'.')]
+        guids=set()
+        for obj in descendants:
+            for part in obj['key'][len(popup['key'])+1:].split('.'):
+                m=re.fullmatch(r'(?:CIGroup|CIButton)\[('+guid_pattern+r'):[^\]]+\]',part)
+                if not m:
+                    U.fail('menu_state_unavailable','The open menu does not identify one standard section.')
+                guids.add(m[1].lower())
+        if descendants:
+            if len(guids)!=1 or next(iter(guids)) not in id_of:
+                U.fail('menu_section_unavailable','The current section cannot be uniquely identified.')
+            selected=id_of[next(iter(guids))]
+    persistent=[o for o in items if o['key']==ci['key']+'.SWINCSC' or
+                o['key'].startswith(ci['key']+'.SWINCSC.')]
+    def exact(rows):
+        return sorted((o['key'],o.get('handle') or '',o.get('title') or '',o.get('url') or '') for o in rows)
+    return popup,selected,descendants,exact(persistent),exact(items)
+
+
+def close_function_panel(scope,args,mode=None):
+    import _ui_operations as U
+    import tc1c
+    import _window_closing as W
+    import _ui_dialogs as D
+    import _keyboard
+    import _code_execution
+    mode=scope.request.mode if mode is None else mode
+    out=dict(ok=False,was_open=None,panel_closed=None,method='none',action_sent=False)
+    try:
+        state=scope.windows(all_forms=True)
+        if D.known(state):
+            U.fail('unexpected_dialog','Answer the active dialog before changing the menu.')
+        mains=[o for o in state[0].values() if o['class']=='MainFrame' and not _code_execution.protected(scope.c,o['key'])]
+        addr=None
+        if args.get('ref') or args.get('key'):
+            addr=scope.resolve({k:args[k] for k in ('ref','key') if args.get(k)},mode)
+            key=addr['key']
+            if addr.get('handle') is None and scope.witness.root_handle:
+                addr['handle']=scope.witness.root_handle
+            if key.startswith('HomePage['):
+                key='MainFrame'+key[len('HomePage'):]
+            mains=[o for o in mains if o['key']==key and (addr.get('handle') is None or addr['handle']==o.get('handle'))]
+        if len(mains)!=1:
+            U.fail('invalid_window','Address one live MainFrame for the command interface.')
+        main=mains[0]
+        menu=_strict_menu(scope,main)
+        out['was_open']=menu[0] is not None
+        if not menu[0]:
+            out.update(ok=True,panel_closed=True)
+            return out
+        section=menu[1]
+        out['panel_closed']=False
+        if not section and not args.get('keyboard_fallback'):
+            U.fail('menu_section_unavailable','The open menu is empty. keyboard_fallback=true permits one local Escape if the editor state is safe.')
+        if not section and menu[2]:
+            U.fail('menu_section_unavailable','The open section could not be identified.')
+        # The native second click targets the already-open section, not a
+        # form editor. 1C may refuse editor properties while that very popup
+        # is open (status 9). Do not assume that a refusal proves clean input.
+        # Known pending input always blocks both routes; only Escape needs
+        # positive clean-editor evidence, as it could reach another control.
+        if any(getattr(scope.c,key,None) for key in ('_pending_text_input','_pending_text_value','_pending_text_owner','_pending_area_edits')):
+            U.fail('input_pending','Finish the tracked input before closing the functions menu.')
+        if not section:
+            if W.active_editor(scope,state):
+                U.fail('input_pending','Finish the active editor before closing the functions menu.')
+        else:
+            try:
+                forms=scope.forms_of(state[1]) if state[1] else []
+                for form in forms:
+                    if W.editor(scope,state[1],form):
+                        U.fail('input_pending','Finish the active editor before closing the functions menu.')
+                out['editor_state']='clean' if forms else 'no_form'
+            except tc1c.OperationError as exc:
+                if exc.status!=9:raise
+                out['editor_state']='unavailable'
+        fresh=scope.windows(all_forms=True)
+        current=_strict_menu(scope,main)
+        if U.signature(fresh[0])!=U.signature(state[0]) or not U.same(fresh[1],state[1]) or current[4]!=menu[4]:
+            U.fail('menu_state_changed','The window or command interface changed before closing.')
+        if section:
+            out['method']='section_click'
+            out['section']=section
+            before=scope.sent
+            with scope.menu_operation(state,main,menu[4]):
+                for kind in ('action','commit'):
+                    result=scope.c.send_cmd(G.CLICK_CI,section['key'],kind=kind,middle=b'',handle=section['handle'])
+                    if not result.get('ok'):
+                        U.fail('menu_close_refused','The selected section click was refused.')
+            out['action_sent']=True
+        else:
+            out['method']='escape'
+            # No new field/window activation. The current clean editor and
+            # exact menu were observed; target the original active window.
+            if W.active_editor(scope,fresh):
+                U.fail('input_pending','The active editor changed before Escape.')
+            with scope.menu_operation(state,main,menu[4]):
+                _keyboard.send_shortcut(scope.S,scope.c,state[1]['key'],['ESC'])
+            out['action_sent']=True
+            U.record_loss(scope,'close_function_panel')
+        scope.S._state['window_key']=None
+        while True:
+            after=scope.windows(all_forms=True)
+            observed=_strict_menu(scope,main)
+            if (U.signature(after[0])!=U.signature(state[0]) or not U.same(after[1],state[1]) or
+                    menu[3]!=observed[3]):
+                U.fail('window_changed','The window or persistent functions panel changed.',
+                       window_changes=scope.changes(state,after))
+            if not observed[0]:
+                out.update(ok=True,panel_closed=True)
+                return out
+            if scope.deadline-time.monotonic()<=.15:
+                U.fail('menu_not_closed','The functions menu is still open. No second toggle was sent.')
+            scope.sleep(.1)
+    except Exception as exc:
+        if scope.unknown or scope.pair:
+            out['action_sent']=None
+            out['panel_closed']=None
+        elif out['method']=='escape' and scope.os_sent is not False:
+            out['action_sent']=scope.os_sent
+        elif out['method']=='section_click' and scope.sent:
+            out['action_sent']=True
+        if out['action_sent'] and getattr(exc,'code',None)!='menu_not_closed':
+            out['panel_closed']=None
+        out.update(U.result_error(exc))
+        return out

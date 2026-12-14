@@ -12,9 +12,11 @@ import uuid
 
 import guids as G
 import tc1c
+import _html_response
 
 FORM_NAME = 'ВнешняяОбработка.Testpilot.Форма.Helper'
 FORM_NAMES = frozenset({FORM_NAME, 'ExternalDataProcessor.Testpilot.Form.Helper'})
+PICKER_FORM_NAMES = frozenset({'ВнешняяОбработка.Testpilot.Форма.FilePicker', 'ExternalDataProcessor.Testpilot.Form.FilePicker'})
 PROTOCOL = 1
 DEFAULT_FORBIDDEN = '''Удалить Delete Записать Write
 УстановитьПривилегированныйРежим SetPrivilegedMode
@@ -33,6 +35,15 @@ class Failure(RuntimeError):
     def __init__(self, code, message, **details):
         super().__init__(message)
         self.result = dict(ok=False, code=code, error=message, **details)
+
+
+class HtmlTransportChanged(Failure):
+    """The bound HTML request was refused before its helper request was written."""
+
+
+def _same_transport(client, stamp):
+    return stamp == _html_response.transport_stamp(client) and (
+        '_html_response_request_lock' not in vars(client) or _html_response.transport_live(client,stamp))
 
 
 def _flag(name):
@@ -168,6 +179,13 @@ def internal_access(client):
 def guard(client, method, key):
     if _internal.get() is client:
         return
+    scope=tc1c.UI_COMPOSITION.get()
+    if scope is not None and scope.c is client and scope.matching_commit(method,key):
+        if protected(client,key):
+            raise Failure('service_form_protected','Use the dedicated Testpilot processing tools to access this form.')
+        # The receiver's original instance was already checked, and only
+        # this matching commit is now permitted by the transport scope.
+        return
     # A server may reconnect with execution disabled while a previously opened
     # service still exists. Identify its form before accepting even guessed keys.
     if key and vars(client).get('_service_guard_installed') and not protected(client, key):
@@ -194,7 +212,7 @@ def filter_objects(client, objects):
     for obj in objects:
         if obj.get('class') == 'ManagedForm' and obj.get('form_name') and obj.get('key'):
             vars(client).setdefault('_service_checked_windows', set()).add(obj['key'].split('.ManagedForm[', 1)[0])
-        if obj.get('form_name') in FORM_NAMES:
+        if obj.get('form_name') in FORM_NAMES | PICKER_FORM_NAMES and obj.get('key'):
             roots.add(obj['key'].split('.ManagedForm[', 1)[0])
     if _internal.get() is client:
         return objects
@@ -266,11 +284,71 @@ def _read(R, obj):
     return result
 
 
-def discover(R, client, *, startup=False):
+_UNCHECKED = object()
+
+
+@contextmanager
+def _service_cache_lock(client):
+    from _diagnostic_reads import CURRENT, acquire
+    reader=CURRENT.get()
+    lock=_html_response._lock(client)
+    if reader is None or reader.c is not client:
+        with lock:
+            yield
+        return
+    acquire(lock,reader.deadline)
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+def _check_discovery(client, stamp, expected=_UNCHECKED):
+    if not _same_transport(client,stamp) or (expected is not _UNCHECKED and
+            vars(client).get('_testpilot_service') is not expected):
+        raise HtmlTransportChanged('html_field_unavailable','The connection changed during helper discovery.')
+
+
+def observe_service(R, client, objects, *, transport=None):
+    """Reconcile the cached helper with one complete, unfiltered application tree."""
+    stamp = _html_response.transport_stamp(client) if transport is None else transport
+    forms = [o for o in objects if o.get('form_name') in FORM_NAMES]
+    with _service_cache_lock(client):
+        _check_discovery(client,stamp)
+        cached = vars(client).get('_testpilot_service')
+        if cached:
+            key = cached['form']['key']
+            if len(forms) == 1 and forms[0]['key'] == key and forms[0].get('handle') == cached['form'].get('handle'):
+                return
+            pending = vars(client).get('_service_pending')
+            if pending:
+                pending.setdefault('service_form_key', key)
+            _invalidate_html_helper_locked(client,drop_pending=False)
+    if len(forms) == 1:
+        try:
+            discover(R, client, objects=objects, expected_transport=stamp)
+        except Failure:
+            pass  # An incompatible service form does not prevent ordinary searches.
+
+
+def discover(R, client, *, startup=False, objects=None, expected_transport=None):
+    from _html_context_snapshots import bound_transport
+    with bound_transport(client):
+        transport=_html_response.transport_stamp(client)
+        if expected_transport is not None:
+            _check_discovery(client,expected_transport)
+        return _discover(R,client,transport,startup=startup,objects=objects)
+
+
+def _discover(R, client, transport, *, startup=False, objects=None):
+    previous=vars(client).get('_testpilot_service')
     with internal(client):
-        objects = R._search_objects(client, R._APPLICATION_ROOT)
-        # Register all protected roots, including when the processing is not configured.
-        filter_objects(client, objects)
+        if objects is None:
+            objects = R._search_objects(client, R._APPLICATION_ROOT)
+        # A reply from an old transport must not alter the replacement's cache.
+        with _service_cache_lock(client):
+            _check_discovery(client,transport,previous)
+            filter_objects(client, objects)
         if startup:
             active = R._window(client)
             active_forms = [o for o in objects if o.get('class') == 'ManagedForm'
@@ -285,6 +363,10 @@ def discover(R, client, *, startup=False):
                     return None, objects
         forms = [o for o in objects if o.get('form_name') in FORM_NAMES]
         if not forms:
+            with _service_cache_lock(client):
+                _check_discovery(client,transport,previous)
+                if previous is not None:
+                    _invalidate_html_helper_locked(client,drop_pending=False)
             return None, objects
         if len(forms) != 1:
             raise Failure('helper_ambiguous', 'More than one Testpilot service form is open.')
@@ -305,14 +387,100 @@ def discover(R, client, *, startup=False):
             if not isinstance(capabilities, list) or any(not isinstance(item, str) for item in capabilities):
                 raise Failure('helper_protocol_error', 'The helper returned invalid capabilities.')
             service['capabilities'] = capabilities
+            from _html_context_snapshots import _instance
+            instance = _instance(info)
+            if 'html_context_snapshots' in capabilities and instance is None:
+                raise Failure('helper_protocol_error', 'The helper returned no HTML instance identifier.')
+            if instance is not None:
+                # Diagnostics may use a helper which reports its identity but
+                # does not implement the newer identity echo in DOM responses.
+                service['html_instance'] = instance
+            if _html_response.CAPABILITY in capabilities:
+                service['_html_paging_transport'] = transport
             service['separators'] = info.get('separators')
             service['language'] = info.get('language')
             service['locale'] = info.get('locale')
             service['system_language'] = info.get('system_language')
             service['date_sample'] = info.get('date_sample')
             service['functions'] = validate_registry(info.get('functions', []))
-        client._testpilot_service = service
+        with _service_cache_lock(client):
+            _check_discovery(client,transport,previous)
+            if previous is not None and (previous.get('html_instance') != service.get('html_instance')
+                    or previous['form']['key'] != service['form']['key']
+                    or previous['form'].get('handle') != service['form'].get('handle')):
+                _invalidate_html_helper_locked(client)
+            pending=vars(client).get('_service_pending') or {}
+            if pending.get('mode')=='html_dom' and (
+                    pending.get('service_form_key',service['form']['key'])!=service['form']['key']
+                    or _pending_helper_instance(pending)!=service.get('html_instance')):
+                client._service_pending=None
+            previous_request = vars(client).get('_service_pending')
+            if replaced_export_origin(client, service, previous_request):
+                client._service_pending = None
+            client._testpilot_service = service
+            client._html_service_seen = True
         return service, objects
+
+
+def _invalidate_html_helper_locked(client, *, drop_pending=True):
+    from _html_context_snapshots import invalidate
+    from _diagnostic_reads import drop_transport
+    invalidate(client, service=True)
+    drop_transport(client)
+    vars(client).pop('_html_response_refs', None)
+    previous = vars(client).get('_service_pending')
+    if drop_pending and previous and previous.get('mode') == 'html_dom':
+        client._service_pending = None
+
+
+def _invalidate_html_helper(client, *, stamp, expected):
+    with _service_cache_lock(client):
+        _check_discovery(client,stamp,expected)
+        _invalidate_html_helper_locked(client)
+
+
+def _pending_helper_instance(pending):
+    """ServiceInfo identity is independent of the negotiated DOM result echo."""
+    witness = pending.get('_html_origin')
+    if pending.get('strict_receipt') and isinstance(witness, tuple) and len(witness) == 4:
+        return witness[1]
+    return pending.get('_service_instance', pending.get('_helper_instance'))
+
+
+def refresh_html_service(R, client, *, rediscover=True):
+    """Read the actual ServiceInfo of a cached helper without moving the work window."""
+    from _html_context_snapshots import bound_transport
+    with bound_transport(client):
+        stamp=_html_response.transport_stamp(client)
+        cached = vars(client).get('_testpilot_service')
+        if not cached or 'ServiceInfo' not in cached.get('fields', {}):
+            if rediscover:
+                return discover(R, client, expected_transport=stamp)[0]
+            raise Failure('execution_pending','The previous helper instance cannot be confirmed. Retrieve its result again.')
+        try:
+            with internal(client):
+                info = _read(R, cached['fields']['ServiceInfo'])
+            capabilities = info.get('capabilities', [])
+            if not info['ok'] or not isinstance(capabilities, list) or any(not isinstance(item, str) for item in capabilities):
+                raise Failure('helper_protocol_error', 'Invalid helper capabilities.')
+        except (Failure, tc1c.OperationError):
+            # A read refusal is not evidence that the helper was replaced.
+            # In particular do not forget an uncertain, already sent action.
+            with _service_cache_lock(client):
+                _check_discovery(client,stamp,cached)
+            if rediscover:
+                return discover(R,client,expected_transport=stamp)[0]
+            pending=vars(client).get('_service_pending') or {}
+            raise Failure('execution_pending','The previous helper instance cannot be confirmed. Retrieve its result again.',
+                          request_id=pending.get('request_id')) from None
+        from _html_context_snapshots import _instance
+        if (_instance(info) != cached.get('html_instance')
+                or set(capabilities) != set(cached.get('capabilities', ()))):
+            _invalidate_html_helper(client,stamp=stamp,expected=cached)
+            return discover(R, client,expected_transport=stamp)[0] if rediscover else None
+        with _service_cache_lock(client):
+            _check_discovery(client,stamp,cached)
+        return cached
 
 
 def prepare(R, client, path, deadline):
@@ -392,20 +560,206 @@ def _remember_action_reply(pending, key, raw):
     pending['action_reply'] = reply
 
 
-def execute(R, client, *, mode, context, code=None, query=None, parameters=None, limit=100, timeout=180,
-            check_permissions=True, options=None, name=None):
+def _finish_pending(client, pending, response, *, synchronous=False):
+    client._service_pending = None
+    if pending.get('file_request'):
+        from _html_file_picker import settle_receipt
+        settle_receipt(client, pending, response)
+    elif pending.get('point_request'):
+        from _html_point import settle_receipt
+        settle_receipt(client, pending, response)
+    elif 'html_transfer' in pending:
+        from _html_documents import settle_transfer
+        settle_transfer(client, pending, response)
+    elif 'html_target' in pending:
+        receipts = vars(client).setdefault('_html_receipts', {})
+        provenance = vars(client).get('_html_pending_stamp')
+        stamp = provenance[1] if provenance and provenance[0] == pending['request_id'] else None
+        if provenance and provenance[0] == pending['request_id']:
+            vars(client).pop('_html_pending_stamp', None)
+        if synchronous and pending.get('strict_receipt'):
+            from _html_dom import ready_refusal
+            if ready_refusal(response, pending['html_target'], request_id=pending['request_id']) is not None:
+                # A delivered readiness probe never executed the requested event.
+                # It is not a public receipt and must not evict real action results.
+                return
+        receipts[pending['request_id']] = (pending['html_target'], response, stamp)
+        if len(receipts) > 16:
+            del receipts[next(iter(receipts))]
+
+
+def _take_html_observation(response, target):
+    """Do not erase contradictory evidence before validating a ready refusal."""
+    inner = response.get('result')
+    if not isinstance(inner, dict):
+        return False, None
+    if (target.get('ready_ms') is not None
+            and inner.get('code') in ('html_target_not_ready', 'html_ready_timeout')):
+        from _html_dom import ready_refusal
+        if ready_refusal(response, target) is None:
+            # Keep the original invalid reply for unpack()/receipt validation.
+            # It is neither a successful probe nor a document observation.
+            return False, None
+    observed = '_snapshot_document' in inner
+    return observed, inner.pop('_snapshot_document', None)
+
+
+def _abandon_uncommitted_html(R, client, service, previous):
+    """Settle a new-mode request whose commit was never sent, without a UI action."""
+    if not _html_response.origin_current(client, previous.get('_html_origin')):
+        raise Failure('html_helper_changed', 'The previous HTML request belongs to a different helper instance.')
+    if vars(client).get('_pending'):
+        client._resync()
+    if previous.get('action_pending'):
+        reply = previous.get('action_reply')
+        if reply is None or reply.get('code') == 'helper_protocol_error':
+            raise Failure('execution_pending', 'The previous execution command has not been confirmed.',
+                          request_id=previous['request_id'])
+    response = _read(R, service['fields'][previous['field']])
+    if not _html_response.origin_current(client, previous.get('_html_origin')):
+        raise Failure('html_helper_changed', 'The previous HTML request belongs to a different helper instance.')
+    if response.get('request_id') == previous['request_id']:
+        # Never discard an actual result, even if a platform unexpectedly ran
+        # the handler before the commit. It still has to match its origin.
+        if previous.get('_helper_instance') is not None and response.get('ok') and (
+                not isinstance(response.get('result'), dict)
+                or response['result'].get('helper_instance') != previous['_helper_instance']):
+            raise Failure('html_helper_changed', 'The previous HTML result belongs to a different helper instance.')
+    else:
+        response = dict(ok=False, code='html_action_not_committed',
+                        error='The HTML request expired before its commit was sent.',
+                        request_id=previous['request_id'], stage='commit', commit_sent=False,
+                        not_dispatched=True, may_be_running=False)
+    response.pop('protocol', None)
+    _take_html_observation(response, previous.get('html_target') or {})
+    _finish_pending(client, previous, response)
+    return response
+
+
+def read_html_desktop_result(R, client, request_id):
+    """Read an already sent transaction; this path never sends a commit."""
+    from _html_dom import unpack
+
+    pending = vars(client).get('_service_pending') or {}
+    helper = vars(client).get('_testpilot_service')
+    sent = pending.get('file_commit_sent') or pending.get('point_commit_sent')
+    form_key = pending.get('service_form_key')
+    if (pending.get('request_id') != request_id or not sent or not helper
+            or form_key is not None and form_key != helper['form']['key']):
+        return None
+    if pending.get('_transport_stamp') is not None and not _same_transport(client, pending['_transport_stamp']):
+        return None
+    if pending.get('_helper_instance') is not None and helper.get('html_instance') != pending['_helper_instance']:
+        return None
+    with internal(client):
+        response = _read(R, helper['fields'][pending['field']])
+    if response.get('request_id') != request_id:
+        return None
+    _finish_pending(client, pending, response)
+    return unpack(response, pending['html_target'])
+
+
+def execute(R, client, *, mode, **options):
+    from _html_context_snapshots import bound_transport
+    if mode == 'html_dom' or (vars(client).get('_service_pending') or {}).get('mode') == 'html_dom':
+        with bound_transport(client):
+            return _execute(R, client, mode=mode, **options)
+    return _execute(R, client, mode=mode, **options)
+
+
+FORM_PROPERTY_READ = 'form_property_read'
+
+
+def form_property_origin(client, service):
+    form = (service or {}).get('form') or {}
+    if not form.get('key') or not form.get('handle'):
+        return None
+    return (form.get('key'), form.get('handle'), _html_response.transport_stamp(client),
+            service.get('html_instance'))
+
+
+def replaced_export_origin(client, service, pending):
+    if not pending or not pending.get('export_private'):
+        return False
+    old = pending.get('_export_origin')
+    new = form_property_origin(client, service)
+    if old is None or new is None:
+        return False
+    # Do not confuse failed discovery with replacement. A freshly read unique
+    # service form, or a different confirmed instance, is positive evidence.
+    return (old[2] != new[2] or old[:2] != new[:2] or
+            old[3] is not None and new[3] is not None and old[3] != new[3])
+
+
+def owns_export_pending(client, service, pending):
+    origin = form_property_origin(client, service)
+    return bool(pending and pending.get('export_private') and origin is not None
+                and pending.get('_export_origin') == origin and _same_transport(client, origin[2]))
+
+
+def owns_form_property_pending(client, service, pending):
+    origin = form_property_origin(client, service)
+    return (pending.get('mode') == 'form_details' and pending.get('purpose') == FORM_PROPERTY_READ
+            and bool(pending.get('request_id'))
+            and origin is not None and pending.get('_property_origin') == origin
+            and _same_transport(client, origin[2]))
+
+
+def _confirm_property_pending(R, client, pending, *, live=False):
+    """Never resume a staged property request against a replacement helper."""
+    service = vars(client).get('_testpilot_service')
+    def same():
+        return (vars(client).get('_service_pending') is pending
+                and vars(client).get('_testpilot_service') is service
+                and owns_form_property_pending(client, service, pending))
+    def refuse():
+        raise Failure('execution_pending', 'The previous form-property request belongs to a different helper or connection.',
+                      request_id=pending['request_id'])
+    if not same():
+        refuse()
+    if live:
+        key, handle, _, instance = pending['_property_origin']
+        observed = R._ref_live_object(client, key)
+        if (not observed or observed.get('key') != key or observed.get('handle') != handle
+                or observed.get('class') != 'ManagedForm' or not same()):
+            refuse()
+        if instance is not None and (refresh_html_service(R, client, rediscover=False) is not service or not same()):
+            refuse()
+    return service
+
+
+def _execute(R, client, *, mode, context, code=None, query=None, parameters=None, limit=100, timeout=180,
+            check_permissions=True, options=None, name=None, page_coordinates=False,
+            strict_receipt=False, ready_deadline=None, purpose=None, cancel_event=None):
+    from _diagnostic_reads import CURRENT as diagnostic_reader, PURPOSE as diagnostic_purpose
+    if mode in ('event_log', 'report_job'):
+        reader = diagnostic_reader.get()
+        if (purpose != diagnostic_purpose or check_permissions or reader is None or reader.c is not client
+                or context != ('server' if mode == 'event_log' else 'client')
+                or not isinstance(options, dict)):
+            raise Failure('invalid_execution_mode', 'This mode is reserved for diagnostic reads.')
+        return reader.private_read(mode, options, timeout)
+    if (vars(client).get('_service_pending') or {}).get('purpose') == diagnostic_purpose:
+        raise Failure('execution_pending', 'Recover the previous private diagnostic request before executing another helper operation.')
     permitted = {'code': SETTINGS.code, 'query': SETTINGS.query,
                  'metadata': SETTINGS.metadata_enabled, 'function': SETTINGS.functions,
-                 'form_context': False, 'form_details': False}
+                 'form_context': False, 'form_details': False, 'html_dom': False, 'export_file': False}
     if mode not in permitted:
         raise Failure('invalid_execution_mode', 'Unknown execution mode.')
+    if purpose is not None and (purpose != FORM_PROPERTY_READ or mode != 'form_details'
+                                or check_permissions or (options or {}).get('row_identity')):
+        raise Failure('invalid_execution_mode', 'Invalid internal form-property request.')
     if check_permissions and not permitted[mode]:
         raise Failure('execution_disabled', 'This execution mode is disabled in the server settings.')
-    if R._state.get('rec_active') is True:
+    recording_row_probe = (mode == 'form_details' and not check_permissions and options
+                           and options.get('row_identity') is True and
+                           (R._state.get('rec_mode') == 'synth' or R._state.get('rec_native_stopped')
+                            or R._state.get('rec_paused_track') is not None))
+    if R._state.get('rec_active') is True and not recording_row_probe:
         raise Failure('execution_not_recordable', 'Finish XML scenario recording before using the Testpilot processing. Use Python tests for these calls.')
     if context not in ('client', 'server'):
         raise Failure('invalid_context', 'context must be client or server.')
-    if mode in ('form_context', 'form_details') and context != 'client':
+    if mode in ('form_context', 'form_details', 'html_dom', 'export_file') and context != 'client':
         raise Failure('invalid_context', 'Form properties are read in the client context.')
     if type(timeout) not in (int, float) or not 0 < timeout <= 3600:
         raise Failure('invalid_timeout', 'timeout must be greater than zero and at most 3600 seconds.')
@@ -418,9 +772,16 @@ def execute(R, client, *, mode, context, code=None, query=None, parameters=None,
     if parameters is not None and not isinstance(parameters, dict):
         raise Failure('invalid_parameters', 'parameters must be a JSON object.')
     request_id = uuid.uuid4().hex
+    transport = _html_response.transport_stamp(client) if mode == 'html_dom' else None
+    html_action = options.get('action') if mode == 'html_dom' else None
+    strict_receipt = bool(strict_receipt and html_action in ('click', 'set', 'focus'))
+    file_action = html_action in ('file_stage', 'file_apply')
+    point_action = html_action == 'point_apply'
+    lease_holder = {'file_stage': 'file_lease', 'file_apply': 'file_lease',
+                    'visual_begin': 'visual_file_lease', 'point_apply': 'point_lease'}.get(html_action)
     request = dict(protocol=PROTOCOL, request_id=request_id, mode=mode, context=context,
                    code=code, query=query, parameters=parameters or {}, limit=limit)
-    if mode in ('metadata', 'form_context', 'form_details'):
+    if mode in ('metadata', 'form_context', 'form_details', 'html_dom', 'export_file'):
         request['options'] = options
     if mode == 'function':
         request['name'] = name
@@ -433,55 +794,163 @@ def execute(R, client, *, mode, context, code=None, query=None, parameters=None,
     old_max = getattr(client, '_max_action_time', None)
     old_resync = vars(client).get('RESYNC_TIMEOUT')
     client.RESYNC_TIMEOUT = timeout
-    client._max_action_time = 0  # The total execution deadline governs every protocol read.
+    # A DOM read has an absolute deadline of its own. Do not let the
+    # implicit socket timeout shorten it; retain an explicitly set action limit.
+    bounded_html_read = html_action in ('context', 'page', 'file_selection') and old_max is None
+    client._max_action_time = old_max if mode == 'html_dom' and not bounded_html_read else 0
     client._io_deadline = time.monotonic() + timeout
+    if (mode in ('html_dom', 'export_file') or purpose == FORM_PROPERTY_READ) and old_deadline is not None:
+        client._io_deadline = min(client._io_deadline, old_deadline)
+
+    def admit():
+        if mode == 'export_file' and cancel_event is not None and cancel_event.is_set():
+            raise Failure('export_delivery_changed', 'The export request was cancelled.')
+        if ready_deadline is not None and time.monotonic() >= ready_deadline:
+            raise Failure('html_ready_timeout', 'The HTML target readiness deadline expired before dispatch.')
     try:
         with internal(client):
+            admit()
+            previous = vars(client).get('_service_pending')
+            if mode == 'export_file' and previous:
+                raise Failure('execution_pending', 'The helper has an unresolved request; no export command was sent.')
+            if previous and previous.get('purpose') == FORM_PROPERTY_READ:
+                if R._state.get('rec_active') is True:
+                    raise Failure('execution_not_recordable', 'Finish XML scenario recording before recovering form properties.')
+                _confirm_property_pending(R, client, previous)
             service = vars(client).get('_testpilot_service')
             if service is None:
                 service, _ = discover(R, client)
             if service is None:
                 raise Failure('helper_not_ready', 'Launch the client with the configured Testpilot processing enabled.')
             previous = vars(client).get('_service_pending')
+            if mode == 'export_file' and previous:
+                raise Failure('execution_pending', 'The helper has an unresolved request; no export command was sent.')
+            property_pending = previous and previous.get('purpose') == FORM_PROPERTY_READ
+            if property_pending:
+                _confirm_property_pending(R, client, previous)
+            if (previous and purpose == FORM_PROPERTY_READ
+                    and not owns_form_property_pending(client, service, previous)):
+                raise Failure('execution_pending', 'Read the pending execution result before requesting form details.')
+            if previous and previous.get('mode') == 'html_dom' and previous.get('_transport_stamp') is not None:
+                if not _same_transport(client, previous['_transport_stamp']):
+                    client._service_pending = None
+                    previous = None
+                elif 'ServiceInfo' in service.get('fields', {}) or _pending_helper_instance(previous) is not None:
+                    service = refresh_html_service(R, client, rediscover=False)
+                    if not service or service.get('html_instance') != _pending_helper_instance(previous):
+                        raise Failure('html_helper_changed', 'The previous HTML request belongs to a different helper instance.')
+            if replaced_export_origin(client, service, previous):
+                client._service_pending = None
+                previous = None
+            if previous and previous.get('export_private'):
+                if (not owns_export_pending(client, service, previous)
+                        or refresh_html_service(R, client, rediscover=False) is not service):
+                    raise Failure('execution_pending', 'The previous private export request belongs to a different helper.')
+                if previous.get('commit_pending') or previous.get('action_pending'):
+                    # No replay of an uncommitted private request after its lease deadline.
+                    if vars(client).get('_pending'):
+                        client._resync()
+                    _finish_pending(client, previous, {})
+                    return dict(ok=False, code='previous_execution_completed',
+                                error='The previous private export request was abandoned. No new request was executed.')
             if previous:
+                if 'service_form_key' in previous and previous['service_form_key'] != service['form']['key']:
+                    raise Failure('execution_pending', 'The previous request belongs to a closed helper form. '
+                                  'Check its outcome before reconnecting.', request_id=previous['request_id'])
+                if previous.get('strict_receipt') and not _html_response.origin_current(client, previous.get('_html_origin')):
+                    raise Failure('html_helper_changed', 'The previous HTML request belongs to a different helper instance.')
+                if previous.get('strict_receipt') and previous.get('commit_state') == 'unsent':
+                    response = _abandon_uncommitted_html(R, client, service, previous)
+                    return dict(ok=False, code='previous_execution_completed',
+                                error='The previous execution completed. No new request was executed.',
+                                previous_result={k: response[k] for k in ('ok', 'request_id', 'code') if k in response})
                 if previous.get('action_pending'):
                     client._resync()
+                    if property_pending:
+                        _confirm_property_pending(R, client, previous)
                     reply = previous.get('action_reply')
                     if reply is None:
                         raise Failure('execution_pending', 'The previous execution command has not been confirmed.')
                     if not reply.get('ok'):
                         if reply.get('code') != 'helper_protocol_error':
-                            client._service_pending = None
+                            _finish_pending(client, previous, reply)
                         _checked(reply)
                     previous.pop('action_pending')
                     previous.pop('action_reply')
                 commit = previous.get('commit_pending')
                 if commit:
+                    if previous.get('strict_receipt'):
+                        raise Failure('execution_pending', 'The previous HTML commit cannot be sent during recovery.',
+                                      request_id=previous['request_id'])
                     # An intervening UI command may still owe a reply. Drain it while
                     # the unsent commit remains recorded, including on resync failure.
                     if vars(client).get('_pending'):
                         client._resync()
+                    if property_pending:
+                        service = _confirm_property_pending(R, client, previous, live=True)
                     # Only retry a frame proven not to have reached the socket.
                     # Once sent, even a receive timeout must never repeat this commit.
                     button = service['fields'][commit]
+                    if previous.get('_transport_stamp') is not None and not _same_transport(client, previous['_transport_stamp']):
+                        raise HtmlTransportChanged('html_field_unavailable', 'The previous HTML request belongs to a closed connection.')
                     previous.pop('commit_pending')
                     try:
                         _checked(client.send_cmd(G.CLICK, button['key'], kind='commit', handle=button['handle']))
                     except tc1c.CommandNotSentTimeout:
                         previous['commit_pending'] = commit
                         raise
+                if property_pending:
+                    service = _confirm_property_pending(R, client, previous, live=not commit)
                 response = _read(R, service['fields'][previous['field']])
+                if property_pending:
+                    _confirm_property_pending(R, client, previous)
                 if response.get('request_id') != previous['request_id']:
-                    raise Failure('execution_pending', 'The previous execution has no matching result yet.', **previous)
-                client._service_pending = None
+                    details = ({'request_id': previous['request_id']}
+                               if previous.get('html_private') or previous.get('export_private') or previous.get('purpose') == FORM_PROPERTY_READ else previous)
+                    raise Failure('execution_pending', 'The previous execution has no matching result yet.', **details)
+                if previous.get('_helper_instance') is not None and response.get('ok') and (
+                        not isinstance(response.get('result'),dict) or response['result'].get('helper_instance') != previous['_helper_instance']):
+                    _invalidate_html_helper(client,stamp=previous['_transport_stamp'],expected=service)
+                    raise Failure('html_helper_changed','The previous HTML result belongs to a different helper instance.')
+                if previous.get('mode')=='html_dom' and isinstance(response.get('result'),dict):
+                    # A recovered receipt is not a fresh document observation.
+                    _take_html_observation(response, previous.get('html_target') or {})
+                _finish_pending(client, previous, response)
                 return dict(ok=False, code='previous_execution_completed',
-                            error='The previous execution completed. No new request was executed.', previous_result=response)
-            if mode in ('metadata', 'function', 'form_context', 'form_details'):
+                            error='The previous execution completed. No new request was executed.', previous_result=({k: response[k] for k in ('ok', 'request_id', 'code') if k in response}
+                                             if previous.get('html_private') or previous.get('export_private') or property_pending else response))
+            if mode == 'html_dom' and options.get('action') == 'receipt':
+                raise Failure('request_unavailable', 'No previous HTML request is pending.')
+            if mode in ('metadata', 'function', 'form_context', 'form_details', 'html_dom', 'export_file'):
                 from _service_metadata import function_arguments
                 capability = {'metadata': 'metadata', 'function': 'custom_functions',
-                              'form_context': 'form_context', 'form_details': 'form_details'}[mode]
+                              'form_context': 'form_context', 'form_details': 'form_details', 'html_dom': 'html_dom', 'export_file': 'spreadsheet_export_files'}[mode]
                 if mode == 'metadata' and options and options.get('format') == 'tester':
                     capability = 'tester_metadata'
+                if mode == 'html_dom':
+                    from _html_dom import FEATURES, required_features
+                    available = set(service.get('capabilities', ()))
+                    missing = required_features(options) - available
+                    if missing == {'html_submit'} and 'html_enter' in available:
+                        raise Failure('html_submit_unsupported', 'Form submission is unavailable on this client build.')
+                    if missing:
+                        raise Failure('helper_version_mismatch', 'The connected helper lacks the requested HTML operation.')
+                    if ('html_context_snapshots' in available or options.get('helper_instance') is not None) and (
+                            options.get('helper_instance') != service.get('html_instance') or options.get('helper_instance') is None):
+                        raise Failure('html_helper_changed', 'The HTML helper instance changed. Read the field again.')
+                    if FEATURES & available:
+                        request['options'] = dict(options, contract=2)
+                        if 'html_typed_controls' in available:
+                            request['options']['typed'] = True
+                        if 'html_snapshot_storage' in available:
+                            request['options']['snapshot_observation'] = True
+                        payload = json.dumps(request, ensure_ascii=False, allow_nan=False)
+                    if (page_coordinates and html_action == 'context' and _html_response.CAPABILITY in available
+                            and service.get('_html_paging_transport') == transport
+                            and _html_response.transport_live(client, transport)):
+                        request['options'] = dict(request['options'], page_coordinates=True)
+                        payload = json.dumps(request, ensure_ascii=False, allow_nan=False)
+                        _html_response.confirm_coordinates(client)
                 if capability not in service.get('capabilities', []):
                     raise Failure('helper_version_mismatch', 'Rebuild or update Testpilot.epf to use this operation.')
                 if mode == 'function':
@@ -491,38 +960,190 @@ def execute(R, client, *, mode, context, code=None, query=None, parameters=None,
                     payload = json.dumps(request, ensure_ascii=False, allow_nan=False)
             prefix = 'Client' if context == 'client' else 'Server'
             fields = service['fields']
+            export_origin = form_property_origin(client, service) if mode == 'export_file' else None
+            if mode == 'export_file' and (export_origin is None or options.get('helper_instance') != service.get('html_instance')
+                    or refresh_html_service(R, client, rediscover=False) is not service):
+                raise Failure('helper_not_ready', 'The spreadsheet-export helper changed.')
+            property_origin = form_property_origin(client, service) if purpose == FORM_PROPERTY_READ else None
+            if purpose == FORM_PROPERTY_READ and property_origin is None:
+                raise Failure('helper_not_ready', 'The form-property helper could not be identified.')
             client._track = None
+            if mode == 'html_dom':
+                from _html_context_snapshots import transport_valid
+                if not transport_valid(client) or (options.get('helper_instance') is not None and (
+                        options.get('session') != vars(client).get('_html_namespace')
+                        or vars(client).get('_testpilot_service') is not service)):
+                    raise HtmlTransportChanged('html_field_unavailable', 'The HTML connection changed while addressing the field.')
+            if mode == 'html_dom' and not _html_response.alias_transport_valid(client):
+                raise HtmlTransportChanged('html_item_stale', 'The HTML reference expired. Read the field again.')
+            if mode == 'html_dom' and page_coordinates and (not _html_response.page_transport_valid(client)
+                    or (request['options'].get('page_coordinates') and (
+                        not _html_response.transport_live(client, transport)
+                        or vars(client).get('_testpilot_service') is not service))):
+                raise HtmlTransportChanged('cursor_unavailable' if options.get('cursor') else 'html_field_unavailable',
+                                           'The connection changed while reading the HTML field. Read the field again.')
+            admit()
+            if ready_deadline is not None:
+                request['options'] = dict(request['options'], ready_ms=max(1, int(1000 * (ready_deadline - time.monotonic()))))
+                payload = json.dumps(request, ensure_ascii=False, allow_nan=False)
             _checked(R.tc_input_html(**_address(fields[prefix + 'Request']),
                                     html='<pre>' + html.escape(payload) + '</pre>'))
+            if purpose == FORM_PROPERTY_READ and (
+                    property_origin != form_property_origin(client, vars(client).get('_testpilot_service'))
+                    or not _same_transport(client, property_origin[2])):
+                raise Failure('helper_not_ready', 'The form-property helper changed before execution.')
             client._service_pending = dict(request_id=request_id, field=prefix + 'Result', mode=mode)
+            if mode == 'export_file':
+                client._service_pending.update(export_private=True, _export_origin=export_origin,
+                                               service_form_key=service['form']['key'])
+            property_record = None
+            if purpose == FORM_PROPERTY_READ:
+                property_record = client._service_pending
+                property_record.update(purpose=purpose,
+                    _property_origin=property_origin)
+            if mode == 'html_dom':
+                client._service_pending['html_private'] = True
+                client._service_pending['_transport_stamp'] = transport
+                client._service_pending['_helper_instance'] = options.get('helper_instance')
+                client._service_pending['_service_instance'] = service.get('html_instance')
+                if service.get('form', {}).get('key'):
+                    client._service_pending['service_form_key'] = service['form']['key']
+            if mode == 'html_dom' and (file_action or point_action or options['action'] in ('click', 'set', 'focus')):
+                client._service_pending['html_action'] = options['action']
+                client._service_pending['html_target'] = {k: options[k] for k in ('form_id', 'field', 'action', 'after_input', 'session', 'native_key', 'native_handle', 'helper_instance') if k in options}
+                if not file_action and not point_action:
+                    client._html_pending_stamp = request_id, transport
+                if strict_receipt:
+                    pending = client._service_pending
+                    witness = _html_response.origin(client)
+                    pending.update(strict_receipt=True, commit_state='unsent', _html_origin=witness)
+                    pending['html_target'].update(strict_receipt=True, _html_origin=witness)
+                    pending['html_target'].update({k: request['options'][k] for k in
+                        ('ready_ms', 'expected_document', 'item_ref', 'within', 'strict_target', 'visible_only')
+                        if k in request['options']})
+            if file_action:
+                client._service_pending['file_request'] = options['file_request']
+            if point_action:
+                client._service_pending.update(point_request=options['point_request'], service_form_key=service['form']['key'])
+            if html_action == 'download' and options.get('job') in vars(client).get('_html_downloads', {}):
+                client._service_pending['html_transfer'] = options['job'], options['operation']
             # Avoid public click readback: the result field itself synchronizes with 1C.
             button = fields['Run' + prefix]
+            scope = tc1c.UI_COMPOSITION.get()
+            if scope is not None:
+                scope.register_helper(client, client._service_pending, service, button, fields[prefix + 'Result'])
             for kind in ('action', 'commit'):
                 try:
-                    _checked(client.send_cmd(G.CLICK, button['key'], kind=kind, handle=button['handle']))
-                except tc1c.CommandNotSentTimeout:
-                    if kind == 'action':
+                    cancellation = None
+                    if mode == 'export_file' and cancel_event is not None and cancel_event.is_set():
+                        # No commit was sent. Never replay this private request.
                         client._service_pending = None
+                        admit()
+                    if mode == 'export_file' and not owns_export_pending(client, service, client._service_pending):
+                        raise Failure('helper_not_ready', 'The spreadsheet-export helper changed.')
+                    if purpose == FORM_PROPERTY_READ:
+                        _confirm_property_pending(R, client, property_record)
+                    if mode=='html_dom' and not transport_valid(client):
+                        raise HtmlTransportChanged('html_field_unavailable', 'The HTML connection closed before execution.')
+                    if strict_receipt:
+                        admit()
+                        if not _html_response.origin_current(client, client._service_pending.get('_html_origin')):
+                            raise HtmlTransportChanged('html_field_unavailable', 'The HTML helper changed before execution.')
+                        if kind == 'commit':
+                            client._service_pending['commit_state'] = 'unknown'
+                    if lease_holder:
+                        from _html_desktop import CANCELLATION, check_lease
+                        try:
+                            check_lease(dict(lease=options[lease_holder], deadline=client._io_deadline))
+                        except Exception:
+                            client._service_pending = None
+                            raise
+                        if file_action and kind == 'commit':
+                            # The platform may run the handler before its acknowledgement
+                            # reaches us. EOF or an interrupted send cannot prove rejection.
+                            client._service_pending['file_commit_sent'] = True
+                            if html_action == 'file_apply':
+                                cancellation = CANCELLATION.get()
+                                if cancellation is not None:
+                                    cancellation.selected = None
+                        if point_action and kind == 'commit':
+                            client._service_pending['point_commit_sent'] = True
+                            cancellation = CANCELLATION.get()
+                            if cancellation is not None:
+                                cancellation.clicked = None
+                    _checked(client.send_cmd(G.CLICK, button['key'], kind=kind, handle=button['handle'],
+                                             **({'send_before': ready_deadline} if ready_deadline is not None else {})))
+                    if strict_receipt and kind == 'commit':
+                        client._service_pending['commit_state'] = 'sent'
+                except tc1c.CommandNotSentTimeout:
+                    if cancellation is not None:
+                        if point_action:
+                            cancellation.clicked = False
+                        else:
+                            cancellation.selected = False
+                    if kind == 'action' or lease_holder:
+                        client._service_pending = None
+                    elif strict_receipt:
+                        client._service_pending['commit_state'] = 'unsent'
                     else:
                         client._service_pending['commit_pending'] = 'Run' + prefix
+                    if ready_deadline is not None and time.monotonic() >= ready_deadline:
+                        raise Failure('html_ready_timeout', 'The HTML target readiness deadline expired before dispatch.') from None
                     raise
                 except TimeoutError:
-                    if kind == 'action' and vars(client).get('_pending'):
+                    if lease_holder:
+                        if kind == 'action':
+                            client._service_pending = None
+                    elif kind == 'action' and vars(client).get('_pending'):
                         pending = client._service_pending
-                        pending.update(action_pending=True, commit_pending='Run' + prefix)
+                        pending['action_pending'] = True
+                        if not strict_receipt:
+                            pending['commit_pending'] = 'Run' + prefix
                         client._pending_reply_callback = lambda raw: _remember_action_reply(pending, button['key'], raw)
+                        witnesses = vars(client).get('_pending_replies', ())
+                        if (len(witnesses) == 1 and client.known_pending() and
+                                (witnesses[0].method, witnesses[0].receiver, witnesses[0].kind) ==
+                                (G.CLICK, button['key'], 'action')):
+                            client._pending_reply_owner = (pending, witnesses[0])
                     raise
-                except (tc1c.OperationError, Failure):
-                    if kind == 'action':
-                        # A complete rejection of the first frame confirms no execution.
-                        client._service_pending = None
+                except (tc1c.OperationError, Failure) as exc:
+                    if kind == 'action' or (point_action and isinstance(exc, tc1c.OperationError)):
+                        # A complete rejection confirms no execution of this frame.
+                        if property_record is None or vars(client).get('_service_pending') is property_record:
+                            client._service_pending = None
                     raise
+            # Once commit was sent, keep its private pending record on
+            # cancellation. The existing recovery path reads it, not replays it.
+            if mode == 'export_file':
+                admit()
             response = _read(R, fields[prefix + 'Result'])
+            if mode == 'export_file' and not owns_export_pending(client, service, client._service_pending):
+                raise Failure('helper_not_ready', 'The spreadsheet-export helper changed.')
+            if purpose == FORM_PROPERTY_READ:
+                _confirm_property_pending(R, client, property_record)
             if response.get('request_id') != request_id:
                 raise Failure('helper_protocol_error', 'The helper returned a result for a different request.', request_id=request_id)
-            client._service_pending = None
             response.pop('protocol', None)
+            if mode == 'html_dom' and options.get('helper_instance') is not None:
+                inner = response.get('result')
+                if response.get('ok') and (not isinstance(inner, dict) or inner.get('helper_instance') != options['helper_instance']):
+                    _invalidate_html_helper(client,stamp=transport,expected=service)
+                    raise Failure('html_helper_changed', 'The HTML helper instance changed. Read the field again.')
+                if response.get('ok') and isinstance(inner,dict):
+                    observed, document = _take_html_observation(response, request['options'])
+                    if (observed and request['options'].get('snapshot_observation') is True
+                            and type(inner.get('ok')) is bool and (not inner['ok'] or all(
+                            inner.get(k)==options.get(k) for k in ('form_id','field','action')))):
+                        from _html_context_snapshots import observe_document
+                        observe_document(client,options.get('native_key'),options.get('native_handle'),document,
+                                         invalidated=document is None)
+            _finish_pending(client, client._service_pending, response, synchronous=True)
             return response
+    except tc1c.UncertainReply:
+        pending = vars(client).get('_service_pending')
+        raise Failure('helper_protocol_error', 'The native reply could not be confirmed. Reconnect before continuing.',
+                      request_id=pending['request_id'] if pending else request_id,
+                      may_be_running=bool(pending), reconnect_required=True) from None
     except TimeoutError:
         pending = vars(client).get('_service_pending')
         raise Failure('execution_timeout', 'The deadline expired. Execution may still be running; the next execution call first reads its result.',

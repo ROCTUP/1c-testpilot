@@ -5,7 +5,7 @@ import sys
 import time
 from pathlib import Path
 
-from _client_process import is_client_process
+from _client_process import is_linux_client_process
 from _screenshots import CaptureError, resolve_process
 
 NAMED_KEYS = (
@@ -40,11 +40,11 @@ def combination(keys):
     return keys
 
 
-def _local_process(client):
+def _local_process(client, deadline=None):
     if sys.platform not in ('win32', 'linux', 'darwin'):
         raise KeyboardError('keyboard_platform_unsupported', 'Local shortcuts require Windows, Linux with X11 or macOS.')
     try:
-        pid, created = resolve_process(client)
+        pid, created = resolve_process(client) if deadline is None else resolve_process(client, deadline)
     except CaptureError as exc:
         code = exc.code.replace('screenshot_', 'keyboard_', 1)
         message = ('Sending a shortcut requires access to the client desktop on the same computer.'
@@ -117,20 +117,64 @@ def activate_target(runtime, client, key, handle=None):
     return active_window
 
 
-def send_shortcut(runtime, client, window_key, keys):
+def send_shortcut(runtime, client, window_key, keys, *, check_only=False, before_send=None):
+    import tc1c
     keys = combination(keys)
-    pid, created = _local_process(client)
+    scope = tc1c.UI_COMPOSITION.get()
+    temporary = vars(client).get('_temporary_open_file_answer')
+    if temporary and (scope is None or scope.open_file_shortcut != (window_key, temporary) or
+                      tuple(keys) != ('CTRL', 'O')):
+        raise tc1c.TemporaryFileAnswerPending()
+    lease = getattr(scope, 'desktop_lease', None)
+    deadline = getattr(client, '_io_deadline', None)
+    pid, created = _local_process(client, deadline) if lease else _local_process(client)
     active = runtime._window(client)
     if not active.get('ok') or active.get('key') != window_key:
         raise KeyboardError('keyboard_window_not_active', 'Activate the addressed 1C window before sending a shortcut.',
                             expected_window=window_key, active_window=active.get('key'))
     request = dict(pid=pid, created=created, keys=keys, title=active.get('title') or '')
+    if lease is not None:
+        lease.check()
+        request.update(lease.request(), deadline=deadline)
+    if check_only:
+        request['check_only'] = True
     remaining = 5.0
-    deadline = getattr(client, '_io_deadline', None)
     if deadline is not None:
         remaining = min(remaining, deadline - time.monotonic())
     if remaining < 1:
         raise KeyboardError('keyboard_deadline_exceeded', 'No time remains to send and release the shortcut keys.')
+    if scope is not None:
+        scope.keyboard_begin(window_key, keys, check_only)
+        # The native focus/receiver proofs may consume part of the original
+        # budget. Recompute at the boundary of the OS helper, not before them.
+        if before_send is not None:
+            before_send()
+        deadline=min(x for x in (getattr(client,'_io_deadline',None),scope.deadline) if x is not None)
+        remaining=min(remaining,deadline-time.monotonic())
+        if remaining<1:
+            raise KeyboardError('keyboard_deadline_exceeded','No time remains to send and release the shortcut keys.')
+        if not check_only:scope.keyboard_sending()
+    try:
+        if not check_only:
+            import _scenario_draft_capture as recording
+
+            capture = recording.current(client)
+            if capture is not None and capture.name != 'get_user_message_texts':
+                recording.before_external(client)
+        out = _post_shortcut(client, request, remaining)
+        if not check_only:
+            recording.confirm_external(client)
+    except BaseException as exc:
+        if scope is not None and not check_only:
+            scope.keyboard_finished(error=exc)
+        raise
+    if scope is not None:
+        if check_only:scope.witness.verify()
+        else:scope.keyboard_finished(result=out)
+    return out
+
+
+def _post_shortcut(client, request, remaining):
     isolated = vars(client).get('_isolated_process')
     try:
         if isolated is not None:
@@ -158,7 +202,11 @@ def dispatch(request):
     try:
         request = dict(request, keys=combination(request['keys']))
         process = psutil.Process(request['pid'])
-        if process.create_time() != request['created'] or not is_client_process(process):
+        if process.create_time() != request['created']:
+            raise KeyboardError('keyboard_client_changed', 'The connected client process changed.')
+        names = ('1cv8.exe', '1cv8c.exe') if sys.platform == 'win32' else ('1cv8', '1cv8c')
+        matching = is_linux_client_process(process) if sys.platform == 'linux' else process.name().lower() in names
+        if not matching:
             raise KeyboardError('keyboard_client_changed', 'The connected client process changed.')
         if sys.platform == 'win32':
             from _keyboard_windows import send

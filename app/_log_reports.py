@@ -1,6 +1,7 @@
 """Report adapters for the shared call journal; no calls to the test client."""
 from datetime import datetime
 import json
+import logging
 import uuid
 
 
@@ -9,17 +10,24 @@ def formats(value):
     if isinstance(value, str):
         value = value.split(',')
     if not isinstance(value, (list, tuple)) or any(not isinstance(v, str) for v in value):
-        raise ValueError('reports must contain html, allure, or none')
+        raise ValueError('reports must contain html, allure, pdf, or none')
     values = list(dict.fromkeys(v.strip().lower() for v in value))
     if values == ['none'] or not values:
         return ()
-    if any(v not in ('html', 'allure') for v in values):
-        raise ValueError('reports must contain html, allure, or none alone')
+    if any(v not in ('html', 'allure', 'pdf') for v in values):
+        raise ValueError('reports must contain html, allure, pdf, or none alone')
     return tuple(values)
 
 
 def identity(event):
-    return event['wait_id'] if event['event'].startswith('wait_') else event['call_id']
+    kind = event['event']
+    if kind.startswith('wait_'):
+        return event['wait_id']
+    if kind.startswith('pytest_step_'):
+        return event['step_id']
+    if kind == 'pytest_failure':
+        return event['failure_id']
+    return event['call_id']
 
 
 def title(event):
@@ -53,6 +61,26 @@ def timestamp(value):
     return round(datetime.fromisoformat(value).timestamp() * 1000)
 
 
+def pytest_step_open(title):
+    try:
+        import allure
+
+        context = allure.step(title)
+        context.__enter__()
+        return context
+    except Exception as exc:
+        logging.getLogger(__name__).warning('Could not start Allure step: %s', exc)
+        return None
+
+
+def pytest_step_close(context, error):
+    if context is not None:
+        try:
+            context.__exit__(type(error) if error is not None else None, error, None)
+        except Exception as exc:
+            logging.getLogger(__name__).warning('Could not finish Allure step: %s', exc)
+
+
 class SessionAllure:
     """Write standard Allure results locally, without an Allure Python dependency."""
     def __init__(self, journal):
@@ -72,7 +100,8 @@ class SessionAllure:
     def begin(self, event):
         node = dict(name=title(event), start=timestamp(event['time']), steps=[])
         parent_id = event.get('wait_id') if event['event'] == 'start' else None
-        parent = self.nodes.get(event.get('parent_call_id')) or self.nodes.get(parent_id)
+        parent = (self.nodes.get(event.get('parent_call_id')) or self.nodes.get(parent_id)
+                  or self.nodes.get(event.get('parent_step_id')))
         (parent['steps'] if parent else self.steps).append(node)
         self.nodes[identity(event)] = node
 
@@ -129,7 +158,9 @@ class PytestAllure:
         self.contexts = {}
 
     def begin(self, event):
-        context = self.allure.step(title(event))
+        role = self.journal.store.pytest_user
+        name = title(event)
+        context = self.allure.step(f'[{role}] {name}' if role is not None else name)
         context.__enter__()
         self.contexts[identity(event)] = context
 

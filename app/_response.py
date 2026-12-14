@@ -10,15 +10,21 @@
   TC1C_RESPONSE_DETAIL = compact (по умолчанию) | full
 """
 import copy
-import os, re, sys, uuid
+import json
+import os, re, uuid
 import _collection
 
 try:
-    from toon_format import encode as _toon_encode
+    from toon_format import dumps as _toon_encode
 except ImportError:
     _toon_encode = None
 
 _REQ_FMT = os.environ.get('TC1C_RESPONSE_FORMAT', 'toon').strip().lower()
+FORMAT = _REQ_FMT
+if FORMAT not in ('toon', 'json'):
+    raise ValueError('TC1C_RESPONSE_FORMAT must be toon or json')
+if FORMAT == 'toon' and _toon_encode is None:
+    raise ImportError('TOON output requires toon-format 1.2.0. Install the project dependencies.')
 DETAIL = os.environ.get('TC1C_RESPONSE_DETAIL', 'compact').strip().lower()
 if DETAIL not in ('compact', 'full'):
     raise ValueError('TC1C_RESPONSE_DETAIL must be compact or full')
@@ -28,13 +34,6 @@ REF_MODE = {'true': 'prefix', '1': 'prefix', 'yes': 'prefix',
 if REF_MODE not in ('off', 'prefix', 'id'):
     raise ValueError('TC1C_COMPACT_REFS must be off, prefix or id')
 
-# Эффективный формат вычисляется ОДИН раз, до регистрации инструментов: и сериализация, и
-# подсказки в описаниях берутся из него. Иначе при недоступном кодировщике ответы ушли бы в JSON
-# с полными адресами, а описания продолжали бы требовать разворачивать ссылки.
-FORMAT = 'toon' if (_REQ_FMT == 'toon' and _toon_encode is not None) else 'json'
-if _REQ_FMT == 'toon' and _toon_encode is None:
-    sys.stderr.write('tc1c: запрошен TC1C_RESPONSE_FORMAT=toon, но пакет toon-format недоступен — '
-                     'ответы отдаются в JSON\n')
 COMPACT = REF_MODE == 'prefix' and FORMAT == 'toon'
 
 _REF_RE = re.compile(r'^@[ph]:\d+')
@@ -49,16 +48,19 @@ ADDR_TOOLS = frozenset({
     'tc_click',
     'tc_choose_from_drop_list', 'tc_execute_choice_from_choice_list',
     'tc_get_context',
+    'tc_get_report_settings', 'tc_set_report_settings',
     'tc_create_snapshot', 'tc_compare_snapshot',
     'tc_get_child_objects', 'tc_find_objects', 'tc_find_object', 'tc_get_context_menu',
     'tc_get_parent', 'tc_get_command_bar', 'tc_get_command_interface',
     'tc_get_current_page', 'tc_find_default_button', 'tc_get_current_item', 'tc_get_current_element',
+    'tc_get_element_actions', 'tc_is_visible', 'tc_is_enabled', 'tc_is_readonly', 'tc_read_fields',
     'tc_set_row_values', 'tc_add_rows',
     'tc_get_list_settings', 'tc_get_list_settings_fields', 'tc_set_list_settings',
     'tc_get_linked_window', 'tc_get_current_area_field',
     'tc_start_choosing', 'tc_execute_command',
-    'tc_select_value',
+    'tc_select_value', 'tc_select_values',
     'tc_search',
+    'tc_get_list_search_fields', 'tc_search_advanced', 'tc_clear_list_search', 'tc_reset_list_settings', 'tc_output_list',
 })
 # Параметры инструментов, несущие адрес объекта: только их проверяем на неразвёрнутые ссылки,
 # чтобы не отклонять обычный текст, начинающийся с '@'.
@@ -67,7 +69,8 @@ _ADDR_ARGS = ('key', 'handle', 'root_key')
 # Only these UI collections have a presentation schema. User results and table
 # values must retain absent properties, even when the response also has UI objects.
 _NODE_COLLECTIONS = frozenset({'objects', 'children', 'elements', 'item',
-                               'changes', 'observed', 'added', 'removed', 'errors'})
+                               'changes', 'observed', 'added', 'removed', 'errors',
+                               'unobserved', 'interaction_changes'})
 
 HINT = ("\n\nResponse format is TOON. Addresses are compacted: a `key` starting with `@p:N` expands "
         "to base_prefixes[\"@p:N\"] + the rest of the key, and a `handle` of `@h:N` expands to "
@@ -213,7 +216,7 @@ def _compact_payload(payload):
     for name, rows in lists:
         if name in node_names and _name_is_redundant(rows):
             rows = _drop_name(rows)     # ДО нормализации, иначе колонка вернётся пустыми ячейками
-        norm = _norm_rows(rows)
+        norm = rows if 'observation' in payload else _norm_rows(rows)
         if name not in node_names:      # табличные данные: только однородная форма, без ссылок
             out[name] = norm
             continue
@@ -254,7 +257,7 @@ def _norm_payload(payload):
     out = dict(payload)
     for k, v in payload.items():
         if k in _NODE_COLLECTIONS and _is_row_list(v):
-            out[k] = _norm_rows(v)
+            out[k] = v if 'observation' in payload else _norm_rows(v)
     return out
 
 
@@ -262,7 +265,7 @@ _ECHO_ACTIONS = frozenset({'click', 'activate', 'input_text', 'clear', 'set_chec
                          'goto_row', 'goto_first_row', 'goto_last_row', 'goto_next_row',
                          'goto_previous_row', 'select_all_rows', 'deselect_all_rows',
                          'set_cell_text', 'end_edit_row', 'cancel_edit_row'})
-_CONNECTION_ACTIONS = frozenset({'connect', 'launch_client', 'disconnect', 'stop_client',
+_CONNECTION_ACTIONS = frozenset({'connect', 'launch_client', 'disconnect', 'stop_client', 'wait_client_ready',
                                'list_connections'})
 
 
@@ -271,6 +274,8 @@ def scenario_result(payload, mode):
     if mode == 'full' or not isinstance(payload, dict):
         return payload
     out = dict(payload, result_mode='summary')
+    if isinstance(out.get('scenario_artifacts'),dict):
+        out['scenario_artifacts']={k:v for k,v in out['scenario_artifacts'].items() if k!='files'}
     steps = out.pop('steps', None)
     if isinstance(steps, list):
         out['step_summary'] = dict(recorded=len(steps),
@@ -308,7 +313,8 @@ def compact_result(payload, action, target=None, connection_count=1, window_stat
             out.pop('target', None)
         if out.get('target_check') == 'present':
             out.pop('target_check', None)
-    if action in _WINDOW_ACTIONS:
+    if (action in _WINDOW_ACTIONS or action == 'execute_choice_from_menu' and out.get('mode')=='context_path'
+            or action in ('click_html_element', 'set_html_value') and 'window' in out and 'diagnostics' in out):
         window = out.get('window')
         previous = window_state.pop('window', None) if window_state is not None else None
         if (isinstance(window, dict) and window.get('ok') is True
@@ -346,6 +352,163 @@ def respond(payload, addrs=False):
         return payload
     data = (_compact_payload(payload) if COMPACT else _norm_payload(payload)) if addrs else payload
     return _toon_encode(data)
+
+
+def _property_groups(entries, identity):
+    """Exact schemas; shared complex values are emitted once, not as padded columns."""
+    groups = {}
+    for address, details in entries:
+        if details is None:
+            if None not in groups:
+                groups[None] = (dict(items=[], details_null=True), ())
+            groups[None][0]['items'].append({identity: address})
+            continue
+        scalars = {k: v for k, v in details.items() if v is None or type(v) in (str, bool, int, float)}
+        common = {k: v for k, v in details.items() if k not in scalars}
+        signature = (tuple(sorted(scalars)), json.dumps(common, sort_keys=True, ensure_ascii=False,
+                                                        allow_nan=False, separators=(',', ':')))
+        if signature not in groups:
+            groups[signature] = ({'items': [], **({'common': common} if common else {})}, tuple(scalars))
+        group, columns = groups[signature]
+        group['items'].append({identity: address, **{k: scalars[k] for k in columns}})
+    return [group for group, _ in groups.values()]
+
+
+def _form_projection(payload, action, addrs):
+    rows = payload.get('elements')
+    if (not isinstance(rows, list) or not rows or not any(isinstance(row, dict) and 'details' in row for row in rows)
+            or 'element_details' in payload):
+        return None
+    identity = 'node_id' if action == 'read_snapshot' else ('ref' if REF_MODE == 'id' else 'key')
+    properties = []
+    clean = []
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get(identity), str) or not row[identity]:
+            return None
+        if 'details' in row:
+            value = row['details']
+            if value is not None and (not isinstance(value, dict) or identity in value):
+                return None
+            properties.append(value)
+        else:
+            properties.append(_ABSENT)
+        clean.append({k: v for k, v in row.items() if k != 'details'})
+    if len({row[identity] for row in clean}) != len(clean):
+        return None
+    data = dict(payload, elements=clean)
+    if addrs:
+        data = _compact_payload(data) if COMPACT else _norm_payload(data)
+    # Address presentation preserves row order. Join using the actual displayed
+    # address, after prefix conversion, rather than generating another reference.
+    data['element_details'] = _property_groups(
+        ((row[identity], value) for row, value in zip(data['elements'], properties) if value is not _ABSENT), identity)
+    return data
+
+
+_ABSENT = object()
+
+
+def _field_projection(payload):
+    rows = payload.get('results')
+    if not isinstance(rows, list) or not rows or 'values' in payload or 'unavailable' in payload:
+        return None
+    clean, values, unavailable = [], [], []
+    for row in rows:
+        if not isinstance(row, dict) or type(row.get('index')) is not int:
+            return None
+        index = row['index']
+        if 'values' in row:
+            if not isinstance(row['values'], dict) or 'index' in row['values']:
+                return None
+            values.append((index, row['values']))
+        errors = row.get('unavailable', {})
+        if not isinstance(errors, dict):
+            return None
+        for prop, cause in errors.items():
+            if not isinstance(cause, dict):
+                return None
+            record = dict(index=index, property=prop, **{k: v for k, v in cause.items() if k in ('code', 'error')})
+            extra = {k: v for k, v in cause.items() if k not in ('code', 'error')}
+            if extra:
+                record['details'] = extra
+            unavailable.append(record)
+        clean.append({k: v for k, v in row.items() if k not in ('values', 'unavailable')})
+    if len({row['index'] for row in clean}) != len(clean):
+        return None
+    out = dict(payload, results=clean)
+    if values:
+        out['values'] = _property_groups(values, 'index')
+    if unavailable:
+        out['unavailable'] = unavailable
+    return out
+
+
+def _has_surrogate(value):
+    if isinstance(value, str):
+        return re.search(r'[\ud800-\udfff]', value) is not None
+    if isinstance(value, dict):
+        return any(_has_surrogate(k) or _has_surrogate(v) for k, v in value.items())
+    if isinstance(value, list):
+        return any(_has_surrogate(v) for v in value)
+    return False
+
+
+def _field_values_for_toon(payload):
+    """Keep valid field values when another value is not valid Unicode."""
+    result = copy.deepcopy(payload)
+    for row in result.get('results', []):
+        for prop, value in row.get('values', {}).items():
+            if _has_surrogate(value):
+                row['values'][prop] = None
+                row.setdefault('unavailable', {})[prop] = dict(
+                    code='value_encoding_failed',
+                    error='The value contains an invalid Unicode code point and cannot be encoded in TOON.')
+                row['status'] = 'partial'
+                result['ok'] = False
+    if _has_surrogate(result):
+        return dict(ok=False, code='response_encoding_failed',
+                    error='The response contains an invalid Unicode code point and cannot be encoded in TOON.')
+    return result
+
+
+def respond_action(payload, action, *, addrs=False):
+    """Only these known MCP results have grouped property presentation."""
+    if action == 'read_fields' and _has_surrogate(payload):
+        if FORMAT == 'json':
+            # Escape invalid UTF-16 code units in the selected JSON format.
+            return json.dumps(payload, ensure_ascii=True, allow_nan=False, separators=(',', ':'))
+        payload = _field_values_for_toon(payload)
+    if FORMAT == 'toon' and isinstance(payload, dict):
+        if action == 'get_context' or action == 'read_snapshot' and payload.get('section') == 'elements':
+            projected = _form_projection(payload, action, addrs)
+        elif action == 'read_fields':
+            projected = _field_projection(payload)
+        elif action=='get_report_settings' and isinstance(payload.get('settings'),list):
+            rows=payload['settings'];identity='ref' if REF_MODE=='id' else 'key'
+            if all(isinstance(r.get(identity),str) and r[identity] for r in rows) and len({r[identity] for r in rows})==len(rows):
+                details=[dict(r.get('details') or {}) for r in rows]
+                projected=dict(payload,settings=_norm_rows([{k:v for k,v in r.items() if k!='details'} for r in rows]))
+                if COMPACT and addrs:
+                    locations=[];addresses=[]
+                    for i,detail in enumerate(details):
+                        for role in ('use','value','comparison','period_start','period_end','period_button'):
+                            if isinstance(detail.get(role),dict) and detail[role].get('key'):
+                                locations.append((i,role));addresses.append(detail[role])
+                    projected['elements']=projected.pop('settings')
+                    projected['item']=addresses
+                    projected=_compact_payload(projected)
+                    projected['settings']=projected.pop('elements')
+                    for row,old in zip(projected['settings'],rows):
+                        row['name']=old['name']  # A logical setting caption is not a redundant object name.
+                    for (i,role),addr in zip(locations,projected.pop('item')):
+                        details[i][role]=addr
+                projected['setting_details']=_property_groups(((row[identity],detail) for row,detail in zip(projected['settings'],details)),identity)
+            else:projected=None
+        else:
+            projected = None
+        if projected is not None:
+            return _toon_encode(projected)
+    return respond(payload, addrs=addrs)
 
 
 def check_ref_args(kwargs):

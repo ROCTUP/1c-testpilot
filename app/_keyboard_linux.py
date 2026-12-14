@@ -36,6 +36,8 @@ def send(request):
                 break
         if isinstance(title, bytes):
             title = title.decode('utf8', errors='replace')
+        if request.get('window_id') is not None and window.id != request['window_id']:
+            raise KeyboardError('keyboard_window_changed', 'The focused X11 window is not the addressed window.')
         # A form tab lives in the main native window; it does not have its own OS caption.
         transient = window.get_full_property(d.intern_atom('WM_TRANSIENT_FOR'), X.AnyPropertyType)
         attributes = window.get_attributes()
@@ -66,10 +68,17 @@ def send(request):
         codes = [d.keysym_to_keycode(XK.string_to_keysym(modifiers[k])) for k in request['keys'][:-1]] + [code]
         if not all(codes):
             raise KeyboardError('keyboard_key_unavailable', 'A shortcut modifier is absent from the X11 keyboard map.')
+        if request.get('check_only'):
+            if any(d.query_keymap()):
+                raise KeyboardError('keyboard_keys_pressed', 'Release the keyboard keys before retrying the shortcut.')
+            return
         # Keep the WM/other X clients from changing focus between the check and injection.
         # No sleeping or waiting for 1C while the server is grabbed.
         d.grab_server()
         try:
+            if request.get('lease'):
+                from _html_desktop import check_lease
+                check_lease(request)
             if d.get_input_focus().focus != focus:
                 raise KeyboardError('keyboard_window_changed', 'The focus changed before the shortcut was sent.')
             if any(d.query_keymap()):

@@ -8,8 +8,9 @@ import re, uuid
 # случайно попавший перед настоящим, даёт «ключ» вида fSecondaryFrame[...]<мусор>, сканер
 # перескакивает через него по мнимой длине и теряет следующий реальный объект.
 # Форма: Класс[GUID-окна] + сегменты .Класс[имя] либо .Класс (напр. .CommandPanel).
-_KEY_RE = re.compile(r'^[A-Za-z][A-Za-z0-9]*\[[0-9a-fA-F-]{36}\]'
-                     r'(\.[A-Za-z][A-Za-z0-9]*(\[[^\[\]]*\])?)*$')
+_KEY_SEGMENT = r'\.[A-Za-z][A-Za-z0-9]*(?:\[[^\[\]]*\])?'
+_KEY_RE = re.compile(r'^[A-Za-z][A-Za-z0-9]*\[[0-9a-fA-F-]{36}\]' + r'(?:' + _KEY_SEGMENT + r')*$')
+_RELATIVE_KEY_RE = re.compile(r'(?:' + _KEY_SEGMENT + r')+')
 _LAST_SEGMENT_RE = re.compile(r'(?:^|\.)([A-Za-z][A-Za-z0-9]*)(?:\[([^\[\]]*)\])?\Z')
 _TITLE_MARK = bytes.fromhex('82f7')   # заголовок: 82 f7 <len8> <utf16>
 
@@ -20,6 +21,11 @@ def is_object_key(s):
     представления ответов. Значение ячейки таблицы вроде 'Order[2026].Line[A]' адресом не
     является — GUID окна обязателен."""
     return isinstance(s, str) and bool(_KEY_RE.match(s))
+
+
+def is_relative_object_path(path):
+    return (isinstance(path,str) and bool(_RELATIVE_KEY_RE.fullmatch(path))
+            and all(ord(ch) >= 32 for ch in path))
 
 
 def _string_layout(raw, i):
@@ -344,7 +350,7 @@ def _navigation_metadata(raw, ke, end, cls):
         result['url'] = value
     return result
 
-def decode_collection(raw, parent=None):
+def decode_collection(raw, parent=None, *, _spans=None):
     """Ответ GetChildObjects -> объекты с key, handle, title, name, class, type.
     Свойства конкретных классов: form_name; url; home_page, is_main.
     title/name приходят в ответе; type — значение перечня платформы, выбранное по байт-коду
@@ -353,7 +359,7 @@ def decode_collection(raw, parent=None):
     parent — ключ объекта-получателя: он приходит служебным эхом конверта и подчинённым
     самому себе не является, поэтому в коллекцию не попадает."""
     items = []
-    spans = _scan_strings(raw)
+    spans = _scan_strings(raw) if _spans is None else _spans
     for idx, (pos, key, h) in enumerate(spans):
         if key == parent:
             continue
@@ -389,3 +395,104 @@ def decode_collection(raw, parent=None):
             item['type'] = tp
         items.append(item)
     return items
+
+
+def confirmed_records(raw, start, end, count, *, single=False):
+    """Walk the declared collection's object descriptors at value boundaries.
+
+    The first descriptor starts with cb 23 95; subsequent descriptors start
+    with eb 23 95 after the previous descriptor's 20 terminator. Lengths and
+    GUIDs must be consumed before looking for the next marker.
+    """
+    def invalid():
+        raise ValueError('Unknown or incomplete object collection.')
+
+    def size(i):
+        tag = raw[i]
+        layout = _string_layout(raw, i)
+        if layout:
+            return layout[1]
+        high, low = tag & 0xf0, tag & 15
+        if tag in (0xc0, 0xe0) and raw[i+1:i+2] == b'\x55':
+            return 18
+        if high in (0x90, 0xb0, 0xd0, 0xf0):
+            if low == 5:
+                return 17
+            if low == 1:
+                return 9
+            if low == 6 and raw[i+1:i+2] == b'\x1a':
+                return 3 + raw[i+2] if i+2 < end else end+1
+            if low in (7, 8, 9, 10, 11, 12):
+                invalid()
+        if high in (0x80, 0xa0, 0xc0, 0xe0) and low in (11, 13, 15):
+            return {11: 2, 13: 3, 15: 5}[low]
+        return 1
+
+    def tail(i):
+        return end-i == 6 and all(0x81 <= n <= 0x8a for n in raw[i:end])
+
+    def metadata(start, finish, key):
+        # A key/handle alone is not a complete object descriptor. Captions and
+        # names occupy two length-delimited slots, followed by type/metadata.
+        # A caption represented by a number uses 81/82 eb <byte> instead of text.
+        def slot(i):
+            if i < finish and raw[i] in (0x81, 0x82):
+                i += 1
+            if i < finish and raw[i] == 0xe1:
+                return i+1
+            layout = _string_layout(raw, i)
+            if i >= finish or raw[i] not in (0xf7, 0xf8, 0xf9, 0xfa, 0xfb, 0xfc) or not layout or i+layout[1] > finish:
+                invalid()
+            return i+layout[1]
+        if start >= finish or raw[start] not in (0x81, 0x82):
+            invalid()
+        caption_end = start+3 if raw[start+1:start+2] == b'\xeb' else slot(start)
+        name_end = slot(caption_end)
+        # Native unmanaged dialogs (including TypeTree) use 82 before their
+        # element subtype where managed forms use 81. Both layouts still have
+        # the two complete bounded slots and the same descriptor terminator.
+        flags = (0x81, 0x82) if '.UnmanagedForm[' in key else (0x81,)
+        if name_end+2 > finish or raw[name_end] not in flags:
+            invalid()
+
+    if not count:
+        if end-start != 7 or raw[start:end] != b'\x81'*7:
+            invalid()
+        return []
+    spans, p = [], start
+    for n in range(count):
+        marker = b'\xe0\x4b\x23\x95' if single else b'\xcb\x23\x95' if n == 0 else b'\xeb\x23\x95'
+        length = len(marker)
+        if raw[p:p+length] != marker or p+length+16 >= end:
+            invalid()
+        pos = p+length+16
+        layout = _string_layout(raw, pos)
+        if raw[pos] & 0xf0 != 0xd0 or not layout or pos+layout[1] > end:
+            invalid()
+        header, length, encoding = layout
+        key = raw[pos+header:pos+length].decode(encoding)
+        if not is_object_key(key):
+            invalid()
+        spans.append((pos, key, raw[pos-16:pos]))
+        p = fields = pos+length
+        while p < end:
+            if single and raw[p:end] == b'\x20\x20':
+                if count != 1:
+                    invalid()
+                metadata(fields, p, key)
+                return spans
+            if raw[p:p+4] == b'\x20\xeb\x23\x95':
+                if n+1 == count:
+                    invalid()
+                metadata(fields, p, key)
+                p += 1
+                break
+            if raw[p:p+2] in (b'\x20\xa1', b'\x20\xa2') and tail(p+2):
+                if n+1 != count:
+                    invalid()
+                metadata(fields, p, key)
+                return spans
+            p += size(p)
+        else:
+            invalid()
+    invalid()

@@ -1,12 +1,15 @@
 """Tester report exports and screenshot values using shared Testpilot operations."""
 from compatible_scenarios.shared.bsl.binary import BinaryData
 from decimal import Decimal
+import hashlib
+import os
 from pathlib import Path
 import io
 import re
 import tempfile
 import time
-import zipfile
+import _export_files
+import _artifacts
 
 from compatible_scenarios.shared.bsl.language import Failure, boolean
 
@@ -24,6 +27,10 @@ def artifact(host, suffix):
 def write_binary(host, value, filename):
     if not isinstance(filename, str) or not filename:
         raise Failure('scenario_failed', 'Write requires a nonempty filename.')
+    try:
+        _artifacts.check_private_destination(filename,host.R)
+    except _artifacts.ArtifactError as exc:
+        raise Failure(exc.code,str(exc)) from exc
     return host.operation('write_screenshot', {'filename': filename},
                           lambda: Path(filename).write_bytes(value.data) and None)
 
@@ -61,7 +68,23 @@ def screenshot(adapter, args, filename=False):
     value = BinaryData(data)
     if not filename: return value
     path = artifact(host, '.png')
-    write_binary(host, value, str(path))
+    if _artifacts.current() is None:
+        write_binary(host, value, str(path))
+    else:
+        proof=[]
+        def write():
+            with path.open('xb') as stream:
+                count=stream.write(data)
+                stream.flush()
+                identity=_artifacts.identity(os.fstat(stream.fileno()))
+            try:
+                info=_artifacts.regular(path)
+                if count==len(data) and info.st_size==len(data) and _artifacts.identity(info)==identity:
+                    proof.append((info,hashlib.sha256(data).hexdigest()))
+            except (OSError,_artifacts.ArtifactError):
+                pass
+        host.operation('write_screenshot',{'filename':str(path)},write)
+        register(host,path,proof[0] if proof else None)
     return str(path)
 
 
@@ -70,21 +93,100 @@ def spreadsheet(adapter, args):
     if obj.data.get('type') != 'SpreadsheetDocumentField':
         raise Failure('unsupported_element_type', 'GetSpreadsheetContent requires a spreadsheet document field.')
     path = artifact(adapter.host, '.xlsx')
-    saved = adapter.action('write_content_to_file', obj, filename=str(path), file_format='xlsx')
-    # An accepted save is not evidence that the file has finished writing.
     deadline = min(adapter.host.deadline, time.monotonic() + 15)
+    from _document_exports import SAVE_PROOF
+    proof=[]
+    token=SAVE_PROOF.set(proof if _artifacts.current() is not None else None)
+    try:
+        saved = adapter.action('write_content_to_file', obj, filename=str(path), file_format='xlsx',
+                               timeout=max(.001, deadline-time.monotonic()))
+    except Failure:
+        if time.monotonic() >= adapter.host.deadline:
+            raise Failure('scenario_timeout', 'The scenario deadline expired.')
+        raise
+    finally:
+        SAVE_PROOF.reset(token)
+    # Reuse the verified save result. Older queues or unavailable local
+    # backends may still permit the previous unique-artifact observation.
     def wait_file():
+        if saved.get('file_verified') is True and saved.get('format_verified') is True and path.is_file():
+            return str(path)
         while True:
+            if time.monotonic() >= adapter.host.deadline:
+                raise Failure('scenario_timeout', 'The scenario deadline expired.')
             try:
-                with zipfile.ZipFile(path) as archive:
-                    if {'[Content_Types].xml', 'xl/workbook.xml'} <= set(archive.namelist()):
-                        if archive.testzip() is None: return str(path)
-            except (OSError, zipfile.BadZipFile, EOFError): pass
+                if _export_files.verify_format(path, 'xlsx', deadline).get('format_verified') is True:
+                    return str(path)
+            except (OSError, ValueError):
+                pass
             if time.monotonic() >= deadline:
+                if time.monotonic() >= adapter.host.deadline:
+                    raise Failure('scenario_timeout', 'The scenario deadline expired.')
                 raise Failure('export_file_unavailable', 'The XLSX file did not become readable within 15 seconds.', filename=str(path))
             adapter.host.pause(.1)
     result = adapter.host.operation('wait_export_file', {'filename': str(path)}, wait_file)
+    if _artifacts.current() is not None:
+        confirmed=None
+        try:
+            info,digest=_artifacts.file_info(path,deadline=deadline)
+            if proof:
+                if len(proof)==1 and digest==proof[0]:
+                    confirmed=(info,digest)
+            elif saved.get('file_verified') is not True:
+                # Legacy native save: independently verify the unique newly
+                # generated file, tying the format proof to the same bytes.
+                checked=_export_files.verify_format(path,'xlsx',deadline)
+                after,after_digest=_artifacts.file_info(path,deadline=deadline)
+                if checked.get('format_verified') is True and digest==after_digest and _artifacts.stamp(info)==_artifacts.stamp(after):
+                    confirmed=(info,digest)
+        except (OSError,RuntimeError,ValueError):
+            pass
+        register(adapter.host,path,confirmed)
     if saved.get('dialog_answer_cleared') is False:
         # Do not erase the successful export or its cleanup diagnostics.
         adapter.host.messages.append('XLSX saved; file-dialog cleanup failed: ' + str(saved.get('cleanup_error')))
     return result
+
+
+def register(host,path,proof):
+    registry=_artifacts.current()
+    if registry is None:
+        return
+    items=getattr(host,'_produced_artifacts',None)
+    if items is None:
+        items=host._produced_artifacts=[]
+    current=host.connections.current
+    owner=current[1].id if current is not None else host.R._state.get('connection_id')
+    try:
+        if proof is None:
+            raise ValueError('Producer did not confirm the file bytes.')
+        info,digest=proof
+        actual,actual_digest=_artifacts.file_info(path,deadline=host.deadline)
+        if _artifacts.stamp(actual)!=_artifacts.stamp(info) or actual_digest!=digest:
+            raise ValueError('Producer file changed.')
+        ident=registry.register_file(path,info,digest,owner)
+        items.append(dict(artifact_id=ident,filename=path.name,connection_id=owner))
+    except (OSError,RuntimeError,ValueError):
+        items.append(None)
+
+
+def summary(host):
+    items=getattr(host,'_produced_artifacts',None)
+    registry=_artifacts.current()
+    if not items or registry is None:
+        return {}
+    root=host.connections.root
+    owner=root[1].id if root is not None else None
+    ident=None
+    error=None
+    with registry.lock:
+        valid=[item for item in items if item is not None and item['artifact_id'] in registry.sources]
+        failed=len(items)-len(valid)
+        try:
+            if len(valid)==1:ident=valid[0]['artifact_id']
+            elif valid:ident=registry.register_bundle([v['artifact_id'] for v in valid],owner)
+        except (RuntimeError,ValueError) as exc:
+            error=dict(code=getattr(exc,'code','artifact_unavailable'),error='The scenario file archive could not be registered.')
+    return dict(scenario_artifacts=dict(artifact_id=ident,artifact_count=len(valid),kind='archive' if len(valid)>1 else 'file',
+                complete=not failed and error is None,failed_count=failed,files=valid,
+                **({'artifact_error':error} if error is not None else {})))

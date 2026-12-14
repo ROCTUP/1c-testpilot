@@ -10,7 +10,7 @@ from _mcp import install
 
 install(_runtime)
 if __name__ == '__main__':
-    _runtime.main()
+    _runtime.main(dedicated_process=True)
 else:
     # Existing extensions/tests patch server's handlers. Keep the same module identity.
     sys.modules[__name__] = _runtime

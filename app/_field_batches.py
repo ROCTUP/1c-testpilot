@@ -1,16 +1,21 @@
 """Bounded field operations. Protocol primitives and connection ownership stay in server."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
+import json
 from typing import Annotated, Literal
 
 from pydantic import (BaseModel, ConfigDict, Field, StrictStr, StrictBool, StrictInt,
                       StrictFloat, ValidationError, model_validator)
 
+import _form_details as D
+
 LIMIT = 100
 _ROW_COLUMNS = ContextVar('testpilot_row_columns', default=None)
 _NATIVE_RECORD_OWNER = ContextVar('testpilot_batch_record_owner', default=None)
+STRICT_PENDING = ContextVar('testpilot_strict_pending', default=False)
 FIELD_ACTIONS = {'read_fields': 'targets', 'set_fields': 'entries'}
-PROPERTIES = ('text', 'presentation', 'edit_text', 'visible', 'enabled', 'readonly')
+NATIVE_PROPERTIES = ('text', 'presentation', 'edit_text', 'visible', 'enabled', 'readonly')
+PROPERTIES = NATIVE_PROPERTIES + D.FIELD_PROPERTIES
 SCALAR_KINDS = {'InputField', 'CheckBoxField', 'RadioButtonField', 'LabelField',
                 'CalendarField', 'TrackBarField', 'ProgressBarField', 'PeriodField'}
 
@@ -52,6 +57,10 @@ class Selection(BaseModel):
     expected: StrictStr | None = None
     max_rows: StrictInt = 500
     timeout: StrictInt | StrictFloat = 180
+    search_text: StrictStr | None = None
+    text: StrictStr | None = None
+    open_create_if_missing: StrictBool = False
+    search_in_choice: StrictBool = False
 
     @model_validator(mode='after')
     def valid_selection(self):
@@ -62,28 +71,90 @@ class Selection(BaseModel):
         return self
 
 
+class MatchValue(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    match: dict[StrictStr,StrictStr]
+    expected: StrictStr
+
+
+class LiteralValue(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    text: StrictStr
+
+
+MultiValues = Annotated[list[StrictStr | MatchValue | LiteralValue],Field(max_length=100)]
+
+
+class MultiSelection(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    values: MultiValues
+    mode: Literal['replace','add','remove'] = 'replace'
+    choice_table: StrictStr | None = None
+    choice_column: StrictStr | None = None
+    choice_form: StrictStr | None = None
+    search_in_choice: StrictBool = False
+    max_rows: StrictInt = 500
+    timeout: StrictInt | StrictFloat = 180
+
+    @model_validator(mode='after')
+    def valid_selection(self):
+        from _multi_value_selection import public_error
+        if bad := public_error(self.model_dump()):
+            raise ValueError(bad['error'])
+        return self
+
+
+SelectionOptions = Selection | MultiSelection
+
+
 class RefSelectEntry(RefTarget):
-    select: Selection
+    select: SelectionOptions
 
 
 class AddressSelectEntry(AddressTarget):
-    select: Selection
+    select: SelectionOptions
+
+
+class NameTarget(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    name: Annotated[StrictStr, Field(min_length=1)]
+
+
+class NameEntry(NameTarget):
+    text: StrictStr
+
+
+class NameCheckEntry(NameTarget):
+    checked: StrictBool
+
+
+class NameSelectEntry(NameTarget):
+    select: SelectionOptions
+
+
+ColumnName = Annotated[StrictStr, Field(description='Exact column element name from discovery, not the displayed column title.')]
 
 
 class CellEntry(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    column: StrictStr
+    column: ColumnName
     text: StrictStr
 
 
 class CheckCellEntry(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    column: StrictStr
+    column: ColumnName
     checked: StrictBool
 
 
-Property = Literal['text', 'presentation', 'edit_text', 'visible', 'enabled', 'readonly']
-CellEntries = Annotated[list[CellEntry | CheckCellEntry], Field(min_length=1, max_length=LIMIT)]
+class SelectCellEntry(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    column: ColumnName
+    select: SelectionOptions
+
+
+Property = Literal[PROPERTIES]
+CellEntries = Annotated[list[CellEntry | CheckCellEntry | SelectCellEntry], Field(min_length=1, max_length=LIMIT)]
 
 
 class RowEntry(BaseModel):
@@ -98,6 +169,8 @@ PropertyList = Annotated[list[Property], Field(min_length=1, max_length=len(PROP
 def public_type(name, mode):
     model = ({'targets': RefTarget, 'entries': RefEntry | RefCheckEntry | RefSelectEntry} if mode == 'id' else
              {'targets': AddressTarget, 'entries': AddressEntry | AddressCheckEntry | AddressSelectEntry})[name]
+    if name == 'entries':
+        model = model | NameEntry | NameCheckEntry | NameSelectEntry
     return Annotated[list[model], Field(min_length=1, max_length=LIMIT)]
 
 
@@ -113,7 +186,7 @@ def refs(action, kw):
     return [item['ref'] for value in items if isinstance(item := plain(value), dict) and 'ref' in item]
 
 
-def bounded(items, fields, allow_select=False):
+def bounded(items, fields, allow_select=False, allow_name=False):
     if not isinstance(items, list) or not 1 <= len(items) <= LIMIT:
         raise Failure('invalid_batch', f'Supply between 1 and {LIMIT} entries.')
     out = [plain(v) for v in items]
@@ -121,6 +194,8 @@ def bounded(items, fields, allow_select=False):
         if 'text' in fields and isinstance(item, dict) and len({'text', 'checked', 'select'} & item.keys()) != 1:
             raise Failure('invalid_batch', 'Each entry must supply exactly one value.', i)
         expected = set(fields)
+        if allow_name and isinstance(item, dict) and 'name' in item:
+            expected = {'name', 'text'}
         if isinstance(item, dict) and 'text' in expected and 'checked' in item:
             expected = (expected - {'text'}) | {'checked'}
         if allow_select and isinstance(item, dict) and 'select' in item:
@@ -134,10 +209,17 @@ def bounded(items, fields, allow_select=False):
             raise Failure('invalid_batch', message, i)
         if 'select' in expected:
             try:
-                selection = Selection.model_validate(item['select'])
+                data = plain(item['select'])
+                selection = (MultiSelection if isinstance(data,dict) and 'values' in data else Selection).model_validate(data)
             except ValidationError as exc:
                 raise Failure('invalid_batch', 'Invalid select options: ' + str(exc), i) from exc
-            out[i] = {**item, 'select': selection.model_dump(exclude_none=True)}
+            options = selection.model_dump(exclude_none=True)
+            for flag in ('open_create_if_missing','search_in_choice'):
+                if not options.get(flag):
+                    options.pop(flag,None)
+            out[i] = {**item, 'select': options}
+        if 'name' in expected and not item['name']:
+            raise Failure('invalid_batch', 'Use a nonempty exact field name.', i)
     return out
 
 
@@ -148,13 +230,20 @@ def resolve_arguments(S, action, kw):
     id_mode = S._address_mode() == 'id'
     names = ['ref'] if id_mode else ['key', 'handle']
     if action == 'set_fields': names.append('text')
-    entries = bounded(kw[slot], names, allow_select=action == 'set_fields')
+    entries = bounded(kw[slot], names, allow_select=action == 'set_fields', allow_name=action == 'set_fields')
     registry = S._refs.for_client(S._need()) if id_mode else None
+    strict=S._element_observation.enhanced(action,kw) or S._minor_ui.new_selection(action,kw)
     resolved = []
     # Resolve every reference before live enumeration can evict entries in a small registry.
     for entry in entries:
-        if id_mode:
+        if 'name' in entry:
+            pass
+        elif id_mode:
             key, handle = registry.resolve(entry['ref'])
+            if strict:
+                if not handle:
+                    raise S._refs.RefError('ref_unavailable','Find the element again; its original handle is required.')
+                S._element_observation.witness_original(S,key,handle,registry._lineage.get(key,()))
             entry = {'key': key, 'handle': handle, **{k: entry[k] for k in ('text', 'checked', 'select') if k in entry}}
         else:
             S._response.check_ref_args(entry)
@@ -188,6 +277,62 @@ def owner(S, key):
     while key and S._key_class(key) != 'ManagedForm':
         key = S._collection_parent(key)
     return key
+
+
+def native_owner(S, key):
+    while key and S._key_class(key) not in ('ManagedForm', 'UnmanagedForm'):
+        key = S._collection_parent(key)
+    return key
+
+
+def clear_pending(c):
+    c._pending_text_input = c._pending_text_value = c._pending_text_choice = c._pending_text_owner = None
+
+
+def strict_children(S, c, key):
+    r = S._read_children(c, key)
+    if not r.get('ok'):
+        raise Failure('input_state_unavailable', 'The open window/form collection could not be read.')
+    return S._form_observation.decode_structure(r['raw'], key)
+
+
+def remember_native_owner(S, c, key, handle):
+    form = native_owner(S, key)
+    if not form or S._key_class(form) != 'UnmanagedForm':
+        c._pending_text_owner = None
+        return
+    window = S._collection_parent(form)
+    # Install the unresolved witness first: a failed observation must never
+    # release the accepted input, even on a LabelField without a text buffer.
+    witness = dict(key=key, handle=handle, form=form, window=window,
+                   form_handle=None, window_handle=None, session=getattr(c, 'sess', None))
+    c._pending_text_owner = witness
+    with observations(c):
+        roots = strict_children(S, c, None)
+        w = next((o for o in roots if o.get('key') == window), None)
+        if not w or not w.get('handle'):
+            return
+        f = next((o for o in strict_children(S, c, window) if o.get('key') == form), None)
+        if f and f.get('handle'):
+            witness.update(form_handle=f['handle'], window_handle=w['handle'])
+
+
+def native_pending_closed(S, c):
+    witness = getattr(c, '_pending_text_owner', None)
+    if (not witness or witness['key'] != getattr(c, '_pending_text_input', None)
+            or not witness['form_handle'] or not witness['window_handle']
+            or witness['session'] != getattr(c, 'sess', None)):
+        return False
+    with observations(c):
+        roots = strict_children(S, c, None)
+        window = next((o for o in roots if o.get('key') == witness['window']), None)
+        if window is None:
+            return True
+        if window.get('handle') != witness['window_handle']:
+            return False
+        # If the address was reused we do not infer anything about the old
+        # editor from the replacement's remembered focus or accepted value.
+        return not any(o.get('key') == witness['form'] for o in strict_children(S, c, witness['window']))
 
 
 def live(S, c, entry):
@@ -263,13 +408,90 @@ def read_property(S, c, obj, prop):
     return result[slot]
 
 
+def property_error(properties):
+    if properties is None:
+        return None
+    if (not isinstance(properties, (list, tuple)) or not properties
+            or any(type(p) is not str or p not in PROPERTIES for p in properties)
+            or len(set(properties)) != len(properties)):
+        return dict(ok=False, code='invalid_properties',
+                    error='Supply unique property names: ' + ', '.join(PROPERTIES) + '.')
+    return None
+
+
+def _unavailable(item, prop, cause, *, keep=False):
+    if not keep:
+        item['values'][prop] = None
+    item.setdefault('unavailable', {})[prop] = cause
+    item['status'] = 'partial'
+
+
+def _extra_fields(S, c, form_key, window, objects, results, properties):
+    props = D.selected_properties(properties)
+    batch = None
+    failure = None
+    try:
+        service, schema = D.available(c)
+        allowed = D.supported(props, schema)
+        if allowed:
+            pending = vars(c).get('_service_pending')
+            if pending and not D.execution.owns_form_property_pending(c, service, pending):
+                raise D.execution.Failure('execution_pending', 'Read the pending execution result before requesting form details.')
+            # Internal structural observations must not evict previously issued refs.
+            with D.budget(c) as expires, (S._refs.observation(c) if S._refs.observed(c) is None else nullcontext()):
+                form, before = D.witness(S, c, form_key, window)
+                native = {o['key']: o for o in before}
+                eligible = [o for o in objects if D._same_element(o, native.get(o['key']))]
+                batch = D.read_batch(S, c, form, eligible, before, allowed, schema, expires, selective=True)
+                for obj in objects:
+                    if not D._same_element(obj, native.get(obj['key'])):
+                        batch.reject(obj['key'], 'context_unstable', 'The field changed before the property read.')
+                if batch.values:
+                    _, after = D.witness(S, c, form_key, window, expected=form)
+                    D.confirm(S, batch, eligible, before, after)
+        else:
+            batch = D.Batch(schema)
+    except (OSError, RuntimeError, ValueError, TypeError) as exc:
+        batch = None
+        failure = D.error_info(exc)
+
+    for obj, item in zip(objects, results):
+        key = obj['key']
+        details = batch.values.get(key, {}) if batch is not None else {}
+        for prop in props:
+            if failure:
+                _unavailable(item, prop, dict(failure))
+            elif prop not in allowed:
+                _unavailable(item, prop, dict(code='helper_version_mismatch',
+                    error='The connected helper does not support this form property.'))
+            elif prop not in details:
+                _unavailable(item, prop, batch.refusal(key, prop))
+            elif any(issue.get('property') in (None, prop) for issue in batch.issues.get(key, ())):
+                _unavailable(item, prop, batch.refusal(key, prop))
+            elif prop == 'choice_list' and ('choice_list_truncated' not in details or
+                    any(issue.get('property') in (None, 'choice_list_truncated')
+                        for issue in batch.issues.get(key, ())) or
+                    details['choice_list_truncated'] and len(details[prop]) != 50):
+                _unavailable(item, prop, dict(code='form_property_unavailable',
+                    error='The choice-list coverage could not be confirmed.'))
+            else:
+                item['values'][prop] = details[prop]
+                if prop == 'choice_list' and details['choice_list_truncated']:
+                    _unavailable(item, prop, dict(code='choice_list_truncated',
+                        error='Only the first 50 choice-list values were read.'), keep=True)
+    return failure
+
+
 def read_fields(S, entries, properties):
     c = S._need()
     out = {'ok': False, 'results': []}
     try:
-        props = PROPERTIES[:1] if properties is None else properties
-        if not isinstance(props, (list, tuple)) or not props or any(p not in PROPERTIES for p in props) or len(set(props)) != len(props):
-            raise Failure('invalid_properties', 'Supply unique property names: ' + ', '.join(PROPERTIES) + '.')
+        invalid = property_error(properties)
+        if invalid:
+            return dict(out, **{k: v for k, v in invalid.items() if k != 'ok'})
+        props = NATIVE_PROPERTIES[:1] if properties is None else tuple(properties)
+        native_props = tuple(p for p in props if p in NATIVE_PROPERTIES)
+        extra_props = tuple(p for p in props if p in D.FIELD_PROPERTIES)
         with observations(c):
             objects, form = targets(S, c, entries)
             window = S._cell_window(c)
@@ -277,20 +499,34 @@ def read_fields(S, entries, properties):
                 raise Failure('form_not_active', 'Activate the owning form before reading its fields.')
             out['results'] = [dict(index=i, name=o.get('name'), status='not_read') for i, o in enumerate(objects)]
             for obj, item in zip(objects, out['results']):
-                S._cell_window(c, window)
-                live(S, c, obj)
+                if native_props:
+                    S._cell_window(c, window)
+                    live(S, c, obj)
                 item.update(status='read', values={})
-                for prop in props:
+                for prop in native_props:
                     try:
                         item['values'][prop] = read_property(S, c, obj, prop)
                     except (Failure, S.tc1c.OperationError) as exc:
                         item['values'][prop] = None
                         item.setdefault('unavailable', {})[prop] = error(exc)
                         item['status'] = 'partial'
-                S._cell_window(c, window)
+                if native_props:
+                    S._cell_window(c, window)
+            if extra_props:
+                failure = _extra_fields(S, c, form, window, objects, out['results'], extra_props)
+                if failure:
+                    out.update(failure)
+                for item in out['results']:
+                    item['values'] = {p: item['values'][p] for p in D.selected_properties(props) if p in item['values']}
         out['ok'] = all(r['status'] == 'read' for r in out['results'])
     except Exception as exc:
         out.update(error(exc))
+        if 'extra_props' in locals() and extra_props:
+            for item in out['results']:
+                if item['status'] != 'not_read':
+                    for prop in D.selected_properties(props):
+                        if prop not in item['values']:
+                            _unavailable(item, prop, error(exc))
     return out
 
 
@@ -299,6 +535,11 @@ def form_closed(S, c, form_key):
     if not form_key or not S._guid_available(c, S.G.GET_CHILD_OBJECTS):
         return False
     window = S._collection_parent(form_key)
+    if STRICT_PENDING.get():
+        roots = strict_children(S, c, None)
+        if not any(o.get('key') == window for o in roots):
+            return True
+        return not any(o.get('key') == form_key for o in strict_children(S, c, window))
     roots = S._read_children(c, None)
     if not roots.get('ok'):
         return False
@@ -331,6 +572,8 @@ def ensure_pending(S, c, allowed):
         failure = S._check_pending_text_input(c)
         if failure:
             raise Failure(failure['code'], failure['error'], details=failure)
+        if not getattr(c, '_pending_text_input', None):
+            return
         # A user can resolve the dialog raised by input and explicitly move on.
         # The remembered input alone must not keep blocking the same form forever.
         form_key = owner(S, pending)
@@ -341,12 +584,12 @@ def ensure_pending(S, c, allowed):
             current = S._input_current(c, form) if form else None
             # '' confirms no current element; None means the read was inconclusive.
             if current is not None and current != pending:
-                c._pending_text_input = None
+                clear_pending(c)
                 return
         # Absence from a successfully read collection establishes closure. A failed
         # lookup, another active window or a preview alone does not establish it.
         if form is None and form_closed(S, c, form_key):
-            c._pending_text_input = None
+            clear_pending(c)
             return
         raise Failure('input_pending', 'Finish or cancel the existing field input before filling other fields.')
 
@@ -388,7 +631,7 @@ def finish_known_field(S, c, obj, other, window):
         current = S._input_current(c, form) if form else None
         if not current or current == obj['key']:
             return False
-        c._pending_text_input = None
+        clear_pending(c)
         return True
 
 
@@ -416,6 +659,7 @@ def checked(S, item, obj, actual, presentation=None):
 
 
 CHECKED_STEP = 'testpilot:set_checked'  # Recording event only; never a protocol method.
+ROW_CHECKBOXES_STEP = 'testpilot:row_checkboxes'
 
 
 def checkbox_state(text):
@@ -425,6 +669,31 @@ def checkbox_state(text):
         raise Failure('checkbox_state_unavailable', 'The checkbox state could not be read as Yes/No. No state is assumed.',
                       details={'value': text})
     return states[value]
+
+
+def apply_checked_state(S, c, obj, before_text, read_after, toggle, *, guarded=False, record_locator=None):
+    """One desired-state primitive. The caller owns the receiver/row proof.
+
+    No second toggle is attempted on an ambiguous result. The semantic event
+    is also necessary when the desired state was already satisfied.
+    """
+    before = checkbox_state(before_text)
+    track = getattr(c, '_track', None)
+    mark = len(track) if track is not None else None
+    if before != obj['checked']:
+        require_result(toggle())
+    with observations(c):
+        actual = read_after()
+        if checkbox_state(actual) != obj['checked']:
+            raise Failure('value_not_confirmed', 'The checkbox did not keep the requested state.')
+    if mark is not None:
+        encoded = (b'1' if obj['checked'] else b'0') + (b'!' if guarded else b'')
+        if guarded and record_locator is not None:
+            encoded=b'guarded:'+json.dumps(dict(record_locator,checked=obj['checked']),
+                                          ensure_ascii=False).encode('utf-8')
+        track[mark:] = [(CHECKED_STEP, obj['key'], encoded, 'action')]
+    return dict(ok=True, changed=before != obj['checked'], checked=obj['checked'], verified=True,
+                value_before=before_text, value_after=actual)
 
 
 def apply_checkbox(S, c, obj):
@@ -440,32 +709,34 @@ def apply_checkbox(S, c, obj):
             if [o.get('key') for o in current.get('item', [])] != [obj['key']]:
                 raise Failure('column_not_current', 'Activate the checkbox column before setting its state.')
         window = S._cell_window(c)
-        before = checkbox_state(read_property(S, c, obj, 'text'))
-    track = getattr(c, '_track', None)
-    mark = len(track) if track is not None else None
-    if before != obj['checked']:
-        require_result(S.tc_set_check(obj['key'], obj['handle']))
-    with observations(c):
+        before = read_property(S, c, obj, 'text')
+    def after():
         S._cell_window(c, window)
-        actual = read_property(S, c, obj, 'text')
-        if checkbox_state(actual) != obj['checked']:
-            raise Failure('value_not_confirmed', 'The checkbox did not keep the requested state.')
-    if mark is not None:
-        track[mark:] = [(CHECKED_STEP, obj['key'], b'1' if obj['checked'] else b'0', 'action')]
-    return {'ok': True, 'changed': before != obj['checked']}
+        return read_property(S, c, obj, 'text')
+    result = apply_checked_state(S, c, obj, before, after, lambda: S.tc_set_check(obj['key'], obj['handle']))
+    return {'ok': True, 'changed': result['changed']}
 
 
-def empty_cell(S, c, key, handle, obj, window):
+def empty_cell(S, c, key, handle, obj, window, *, row_guard=None):
     """Verify conditional empty text with the existing guarded editor readback."""
+    if row_guard is not None:
+        row_guard.check()
     current = S.tc_get_current_item(key, handle)
     items = current.get('item', [])
     if not current.get('ok') or len(items) != 1:
         raise Failure('editor_unavailable', 'The current column could not be identified for verification.')
     previous = items[0]
     require_result(S.tc_activate(obj['key'], obj['handle']))
-    value_empty = S._verify_empty_cell(c, key, handle, obj, window)
+    if row_guard is not None:
+        row_guard.check()
+        value_empty = S._verify_empty_cell(c, key, handle, obj, window, row_guard=row_guard)
+        row_guard.check()
+    else:
+        value_empty = S._verify_empty_cell(c, key, handle, obj, window)
     if previous['key'] != obj['key']:
         require_result(S.tc_activate(previous['key'], previous['handle']))
+        if row_guard is not None:
+            row_guard.check()
         after = S.tc_get_current_item(key, handle)
         if [o.get('key') for o in after.get('item', [])] != [previous['key']]:
             raise Failure('verification_cleanup_failed', 'The current column could not be restored after verification.')
@@ -503,7 +774,7 @@ def finish_record(S, c, mark, action, out):
 
 
 def row_objects(S, c, key, cells, columns=None, verify_live=True):
-    values = bounded(cells, ['column', 'text'])
+    values = bounded(cells, ['column', 'text'], allow_select=True)
     cols = S._table_columns(c, key) if columns is None else columns
     objects, seen = [], set()
     for i, value in enumerate(values):
@@ -520,10 +791,10 @@ def row_objects(S, c, key, cells, columns=None, verify_live=True):
             raise Failure('invalid_column', 'Use a unique column element name returned for this table.', i,
                           details=detail)
         if found[0].get('type') != expected_kind:
-            raise Failure('invalid_column', 'Use text for input columns and checked for checkbox columns.', i,
+            raise Failure('invalid_column', 'Use text or select for input columns and checked for checkbox columns.', i,
                           details={'column': value['column'], 'type': found[0].get('type'),
                                    'expected_type': expected_kind})
-        obj = {**found[0], **{k: value[k] for k in ('text', 'checked') if k in value}}
+        obj = {**found[0], **{k: value[k] for k in ('text', 'checked', 'select') if k in value}}
         if verify_live:
             live(S, c, obj)
         objects.append(obj)
@@ -623,6 +894,30 @@ def add_rows(S, key, handle, rows):
     return out
 
 
+def current_column_mode(S, c, key, handle, column, window, out):
+    out['edit_finished'] = None
+    S._cell_window(c, window)
+    selected = S.tc_get_current_item(key, handle)
+    require_result(selected)
+    mode = S._cell_flag(c, S.G.CURRENT_MODE_IS_EDIT, key, handle)
+    out['edit_finished'] = None if mode is None else not mode
+    if [o.get('key') for o in selected.get('item', [])] != [column]:
+        raise Failure('column_not_current', 'The form focused another column. Inspect the current editor.')
+    if mode is None:
+        raise Failure('edit_state_unavailable', 'The row edit mode could not be read.')
+    return mode
+
+
+def row_identity(S, c, key):
+    state = S._table_reading.helper_state(S, c, key, row_identity=True)
+    return state.get('row_identity') if state else None
+
+
+def check_row_identity(S, c, key, original):
+    if original is not None and row_identity(S, c, key) != original:
+        raise Failure('current_row_changed', 'The original table row is no longer current. Inspect the table before continuing.')
+
+
 def write(S, entries=None, key=None, handle=None, cells=None):
     c = S._need()
     row = key is not None
@@ -633,7 +928,10 @@ def write(S, entries=None, key=None, handle=None, cells=None):
         out['edit_finished'] = None
     mark, current, window = None, None, None
     record_token = None
-    immediate_checks = False
+    direct_checks = False
+    checkbox_row = False
+    original_row = None
+    track = batch_mark = None
     try:
         with observations(c):
             if row:
@@ -658,10 +956,19 @@ def write(S, entries=None, key=None, handle=None, cells=None):
                 if mode is None:
                     raise Failure('edit_state_unavailable', 'The row edit mode could not be read.')
                 out['edit_finished'] = not mode
-                immediate_checks = mode is False and all('checked' in obj for obj in objects)
+                initially_editing = mode
+                checkbox_row = all('checked' in obj for obj in objects)
+        if not row:
+            from _action_observation import prepare
+            prepare(c, action)
         mark = begin_record(S, c, action)
         if mark is not None:
             record_token = _NATIVE_RECORD_OWNER.set(c)
+        track = getattr(c, '_track', None) if checkbox_row else None
+        batch_mark = len(track) if track is not None else None
+        if checkbox_row:
+            original_row = row_identity(S, c, key)
+            direct_checks = original_row is not None and not initially_editing
         for obj, current in zip(objects, out['results']):
             current['status'] = 'checking'
             with observations(c):
@@ -678,25 +985,28 @@ def write(S, entries=None, key=None, handle=None, cells=None):
                 if 'checked' in obj:
                     current['checked_before'] = checkbox_state(before)
             if row:
+                out['edit_finished'] = None
                 require_result(S.tc_activate(obj['key'], obj['handle']))
-                S._cell_window(c, window)
-                selected = S.tc_get_current_item(key, handle)
-                mode = S._cell_flag(c, S.G.CURRENT_MODE_IS_EDIT, key, handle)
-                out['edit_finished'] = None if mode is None else not mode
-                if [o.get('key') for o in selected.get('item', [])] != [obj['key']]:
-                    raise Failure('column_not_current', 'The form focused another column. Inspect the current editor.')
-                if mode is False and current['index'] == 0 and not immediate_checks:
+                mode = current_column_mode(S, c, key, handle, obj['key'], window, out)
+                check_row_identity(S, c, key, original_row)
+                if not mode and current['index'] == 0 and not initially_editing and not direct_checks:
                     out['edit_finished'] = None
-                    require_result(S.tc_change_row(key, handle))
-                    mode = S._cell_flag(c, S.G.CURRENT_MODE_IS_EDIT, key, handle)
-                out['edit_finished'] = None if mode is None else not mode
-                if mode is not True and not (immediate_checks and mode is False):
+                    start = S.tc_change_row(key, handle)
+                    if start.get('code') == 'row_edit_refused' and start.get('edit_mode') is False:
+                        out['edit_finished'] = True
+                    require_result(start)
+                    mode = current_column_mode(S, c, key, handle, obj['key'], window, out)
+                if mode:
+                    direct_checks = False
+                elif not direct_checks:
                     raise Failure('row_edit_interrupted', 'Row editing did not start or was interrupted. Inspect the table.')
             current['status'] = 'attempted'
             if 'select' in obj:
                 result = S.tc_select_value(obj['key'], obj['handle'], **obj['select'])
                 current['selection'] = result
             else:
+                if direct_checks:
+                    out['edit_finished'] = None  # The toggle may open an editor even if readback fails.
                 result = (apply_checkbox(S, c, obj) if 'checked' in obj else
                           S.tc_input_text(obj['key'], obj['text'], obj['handle']))
             require_result(result)
@@ -706,29 +1016,31 @@ def write(S, entries=None, key=None, handle=None, cells=None):
                 if finish_known_field(S, c, obj, other, window):
                     result['edit_finished'] = True
             with observations(c):
-                S._cell_window(c, window)
                 if row:
-                    selected = S.tc_get_current_item(key, handle)
-                    mode = S._cell_flag(c, S.G.CURRENT_MODE_IS_EDIT, key, handle)
-                    out['edit_finished'] = None if mode is None else not mode
-                    accepted_mode = mode is True or (immediate_checks and mode is False)
-                    if [o.get('key') for o in selected.get('item', [])] != [obj['key']] or not accepted_mode:
-                        raise Failure('row_edit_interrupted', 'The editor changed while entering text. Inspect the table.')
+                    mode = current_column_mode(S, c, key, handle, obj['key'], window, out)
+                    check_row_identity(S, c, key, original_row)
+                    if mode:
+                        direct_checks = False
+                    elif not direct_checks:
+                        raise Failure('row_edit_interrupted', 'The editor closed while filling the row. Inspect the table.')
                     actual = read_property(S, c, obj, 'text' if 'checked' in obj else 'edit_text')
                     checked(S, current, obj, actual)
                 else:
+                    S._cell_window(c, window)
                     if obj.get('text') and result.get('edit_finished') is not True:
                         raise Failure('input_pending', 'Input is unfinished or unverified. Inspect the field and any selection dialog.')
                     actual, presentation = field_value(S, c, obj)
                     checked(S, current, obj, actual, presentation)
-            current['status'] = 'entered' if row else 'completed'
+            current['status'] = 'entered' if row and not direct_checks else 'completed'
             out['completed'] += 1
         current = None
         if row:
             out['edit_finished'] = None
-            with observations(c):
-                mode = S._cell_flag(c, S.G.CURRENT_MODE_IS_EDIT, key, handle)
-            if mode is True:
+            if direct_checks:
+                with observations(c):
+                    mode = current_column_mode(S, c, key, handle, objects[-1]['key'], window, out)
+            if not direct_checks or mode:
+                out['edit_finished'] = None
                 require_result(S.tc_end_edit_row(key, handle))
             with observations(c):
                 S._cell_window(c, window)
@@ -749,13 +1061,22 @@ def write(S, entries=None, key=None, handle=None, cells=None):
                         checked(S, item, obj, actual, presentation)
                     item['status'] = 'completed'
                     if item['verified'] is None and out['final_verified'] is True: out['final_verified'] = None
+                    if not row and item['verified'] is True:
+                        from _action_observation import written_value
+                        written_value(c, 'set_fields', obj, text=actual, presentation=presentation)
                 except Failure as exc:
                     if exc.code != 'value_not_confirmed':
                         raise
                     item['status'] = 'not_confirmed'
                     out['final_verified'] = False
             S._cell_window(c, window)
+            if row:
+                check_row_identity(S, c, key, original_row)
         out['ok'] = out['final_verified'] is not False
+        if out['ok'] and track is not None:
+            values = [{'column': obj['name'], 'checked': obj['checked']} for obj in objects]
+            payload = json.dumps(values, ensure_ascii=False).encode('utf-8')
+            track[batch_mark:] = [(ROW_CHECKBOXES_STEP, key, payload, 'action')]
         if not out['ok']:
             out.update(code='final_values_not_confirmed', error='Some values changed or could not be confirmed after filling. Inspect results before continuing.')
     except Exception as exc:
@@ -773,6 +1094,10 @@ def write(S, entries=None, key=None, handle=None, cells=None):
         out['final_verified'] = None
     finally:
         try:
+            if not out['ok'] and track is not None and len(track) > batch_mark:
+                # Even a refused change can move the cursor in a form handler.
+                S._state.setdefault('rec_native_errors', []).append(action)
+                out['recording_complete'] = False
             finish_record(S, c, mark, action, out)
         finally:
             if record_token is not None:

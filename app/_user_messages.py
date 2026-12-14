@@ -22,11 +22,23 @@ def read(client, key):
     return dict(ok=True, messages=messages)
 
 
-def panel(runtime, client, key, *, keep_open=False):
+def panel(runtime, client, key, *, keep_open=False, open_if_closed=True, wait=0):
+    until = time.monotonic() + wait if wait else None
+    outer_deadline = getattr(client, '_io_deadline', None)
+    if until is not None and outer_deadline is not None:
+        until = min(until, outer_deadline)
     initial = read(client, key)
+    while until is not None and initial.get('status_code') == 17:
+        remaining = until - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(.05, remaining))
+        if outer_deadline is not None and time.monotonic() >= outer_deadline:
+            return initial
+        initial = read(client, key)
     if initial.get('ok'):
         return dict(ok=True, panel_open=True, opened=False) if keep_open else initial
-    if initial.get('status_code') != 17:
+    if not open_if_closed or initial.get('status_code') != 17:
         return initial  # A malformed response is not evidence of a closed panel.
     if not keep_open:
         minimum = TOOL_MIN_VERSION['tc_close_user_messages_panel']

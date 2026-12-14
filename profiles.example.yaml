@@ -10,7 +10,11 @@ profiles:
     user: Администратор                 # Пользователь 1С.
     password: ''                        # Пароль строкой; '' — пустой. Вместо него можно password_env.
     desktop: isolated                   # isolated — отдельный рабочий стол; default — обычный (по умолчанию).
+    # screen_resolution: [1366, 768]    # Только Linux isolated; разрешение нового Xvfb, не размер окна.
+    # external_open_mode: auto          # Linux. Запись ссылок на isolated, открытие с записью на default.
+    html_console_history: false         # Linux: разрешить чтение сохранённых ошибок загрузки HTML через локальный инспектор.
     wait: 90                            # Ожидание запуска и подключения в секундах; по умолчанию 120.
+    noninteractive_startup: false       # true — отключить стартовые диалоги платформы.
     connect: true                       # Сразу подключиться после запуска (по умолчанию).
     code_epf: 'onec/Testpilot/Testpilot.epf'  # Необязательно: путь к обработке для этой базы.
                                         # В Python запускает обработку для обоих методов; в MCP — при включённом инструменте.
@@ -30,13 +34,23 @@ profiles:
   ut_server:
     description: УТ, серверная база
     base: 'server1c\Trade'               # Адрес сервера 1С и имя информационной базы.
-    server: true                        # Серверная база; false (по умолчанию) — файловая.
+    server: true                        # Серверная строка; false (по умолчанию) — путь или URL публикации.
     user: Администратор
     password_env: UT_SERVER_PASSWORD
     version: '8.3.27.1859'
     port: 1600                          # Порт клиента тестирования; если не указан, выбирается свободный.
     wait: 120
     connect: false                      # Дождаться открытия порта без подключения MCP к клиенту.
+
+  # Опубликованная база: URL автоматически выбирает /WS и тонкий клиент.
+  ut_published:
+    description: УТ, опубликованная база
+    base: 'https://example.org/trade/'
+    user: Администратор
+    password_env: UT_PUBLICATION_PASSWORD
+    version: '8.3.27'
+    desktop: isolated
+    noninteractive_startup: true
 
   # Подключение к клиенту, запущенному профилем ut_server на компьютере MCP-сервера.
   local_started:

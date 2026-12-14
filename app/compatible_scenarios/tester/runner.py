@@ -442,6 +442,13 @@ class Runner:
         with self.connections.bound():
             return self.operation(name, arguments, lambda: self.R._ACTIONS[self.R._ACTION_GROUP[name]][name](**arguments))
 
+    def ordered_table_rows(self,key,handle,columns):
+        """Internal observation for CheckTable, not a new scenario-language method."""
+        from _form_baselines import ordered_table_rows
+        with self.connections.bound():
+            return self.operation('read_rows',dict(key=key,handle=handle,columns=columns),
+                lambda:ordered_table_rows(self.R,self.client,key,handle,columns))
+
     def metadata(self):
         from compatible_scenarios.tester.metadata import get
         return get(self)
@@ -726,6 +733,8 @@ def execute_program(R, client, repository, program, parameters, timeout, applica
     finally: client._io_deadline = old_deadline
     out.update(steps=runner.steps, steps_total=runner.operations, steps_truncated=runner.operations > len(runner.steps),
                messages=runner.messages, message_details=runner.message_details, diagnostics=runner.diagnostics, elapsed=round(time.monotonic()-started, 3))
+    from compatible_scenarios.tester.files import summary
+    out.update(summary(runner))
     return out, runner.connections.continuation()
 
 
@@ -839,6 +848,8 @@ def run(R, *, path, framework='tester', parameters=None, roots=None, timeout=180
         out = dict(ok=False, code='invalid_scenario' if runner is None else 'scenario_failed', error=str(exc))
     if runner is not None:
         out.update(steps=runner.steps, steps_total=runner.operations, steps_truncated=runner.operations > len(runner.steps), messages=runner.messages, message_details=runner.message_details, diagnostics=runner.diagnostics)
+        from compatible_scenarios.tester.files import summary
+        out.update(summary(runner))
     out['elapsed'] = round(time.monotonic()-started, 3)
     return out
 

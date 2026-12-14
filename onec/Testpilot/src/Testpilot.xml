@@ -16,6 +16,7 @@
 		</Properties>
 		<ChildObjects>
 			<Form>Helper</Form>
+			<Form>FilePicker</Form>
 		</ChildObjects>
 	</ExternalDataProcessor>
 </MetaDataObject>

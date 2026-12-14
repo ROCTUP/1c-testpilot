@@ -6,9 +6,9 @@ import re
 import sys
 import time
 
-from _client_process import is_client_process
+from _client_process import is_linux_client_process
 from _screenshots import CaptureError, validate_options
-from _screenshot_image import MAX_PIXELS, transform
+from _screenshot_image import MAX_PIXELS, html_region, transform, visible_html_region
 
 MAX_WINDOWS = 2048
 SETTLE_TIMEOUT = 2.5
@@ -69,7 +69,7 @@ def almost_same(previous, current):
 
 
 class Desktop:
-    def __init__(self, pid):
+    def __init__(self, pid, *, geometry_only=False):
         from Xlib import X, display
         from Xlib.ext import res
         self.X, self.res, self.pid = X, res, pid
@@ -78,11 +78,11 @@ class Desktop:
         except Exception as exc:
             raise CaptureError('screenshot_desktop_unavailable', 'Cannot access the client desktop. Set DISPLAY and XAUTHORITY for its graphical session.') from exc
         self.root = self.d.screen().root
-        if not self.d.has_extension('Composite') or not self.d.has_extension('X-Resource'):
+        if (not geometry_only and not self.d.has_extension('Composite')) or not self.d.has_extension('X-Resource'):
             raise CaptureError('screenshot_capture_unavailable', 'This display does not support identifying and capturing individual client windows.')
-        v = self.d.composite_query_version()
+        v = self.d.composite_query_version() if not geometry_only else None
         r = self.d.res_query_version()
-        if (v.major_version, v.minor_version) < (0, 2) or (r.server_major, r.server_minor) < (1, 2):
+        if (v is not None and (v.major_version, v.minor_version) < (0, 2)) or (r.server_major, r.server_minor) < (1, 2):
             raise CaptureError('screenshot_capture_unavailable', 'The display extensions are too old for individual client window capture.')
         self.atoms = {}
         self.visuals = {v.visual_id: v for depth in self.d.screen().allowed_depths for v in depth.visuals}
@@ -100,7 +100,7 @@ class Desktop:
                     border=g.border_width, depth=g.depth, visual=a.visual,
                     mapped=a.map_state == self.X.IsViewable)
 
-    def snapshot(self):
+    def snapshot(self, *, all_windows=False, select=True):
         from Xlib.error import BadWindow
         found, scanned = [], 0
         # Recurse through window-manager frames, but not through a 1C window's controls.
@@ -121,7 +121,7 @@ class Desktop:
                             walk(w, depth + 1, (self.window_info(w, a),) + parents)
                         continue
                     g = w.get_geometry()
-                    if g.width < 16 or g.height < 16 or g.depth == 0:
+                    if g.depth == 0 or (not all_windows and (g.width < 16 or g.height < 16)):
                         continue
                     xy = self.root.translate_coords(w, 0, 0)
                     wm = self.prop(w, 'WM_STATE')
@@ -152,7 +152,37 @@ class Desktop:
             except BadWindow:
                 focus_id = None
                 break
-        return select_windows(found, focus_id)
+        main_windows = [w for w in found if min(w['rect'][2:]) >= 16] if all_windows else found
+        selected = select_windows(main_windows, focus_id) if select else []
+        return (selected, found) if all_windows else selected
+
+    def child_rectangles(self, anchor):
+        root = self.d.create_resource_object('window', anchor)
+        pending = list(root.query_tree().children)
+        found, seen = [], 0
+        while pending:
+            seen += 1
+            if seen > MAX_WINDOWS:
+                raise CaptureError('html_screenshot_geometry_unavailable', 'Too many native controls to verify the HTML area.')
+            child = pending.pop()
+            attrs = child.get_attributes()
+            if attrs.map_state != self.X.IsViewable:
+                continue
+            data = self.window_info(child, attrs)
+            if data['depth'] > 0:
+                found.append(outside_border(data))
+            pending.extend(child.query_tree().children)
+        return found
+
+    def opaque_rectangle(self, data):
+        if data['depth'] != 24 or data['parents'] or not self.d.has_extension('SHAPE'):
+            return False
+        w = self.d.create_resource_object('window', data['id'])
+        shape = w.shape_query_extents()
+        opacity = self.prop(w, '_NET_WM_WINDOW_OPACITY')
+        return (not shape.bounding_shaped and not shape.clip_shaped
+                and (opacity is None or list(opacity) == [0xffffffff]))
+
 
     def pixels(self, item):
         # A compositor may redirect only the outer window-manager frame. Capture
@@ -248,6 +278,12 @@ class Desktop:
         return canvas, missing
 
 
+def outside_border(window):
+    x, y, width, height = window['rect']
+    b = window['border']
+    return x-b, y-b, width+2*b, height+2*b
+
+
 def capture_linux(request):
     import psutil
     validate_options(request['scale'], request['grid'], request['region'])
@@ -258,7 +294,7 @@ def capture_linux(request):
     try:
         process = psutil.Process(request['pid'])
         current = (process.is_running() and process.create_time() == request['created']
-                   and is_client_process(process))
+                   and is_linux_client_process(process))
     except psutil.Error as exc:
         raise CaptureError('screenshot_client_unavailable',
                            'The connected 1C process is no longer available or cannot be inspected.') from exc
@@ -269,6 +305,40 @@ def capture_linux(request):
         start = time.monotonic()
         # Protocol command completion can precede asynchronous GTK window creation.
         time.sleep(.15)
+        proof = request.get('html_proof')
+        if proof is not None:
+            while time.monotonic() - start < SETTLE_TIMEOUT:
+                desktop.d.grab_server()
+                try:
+                    windows, owned = desktop.snapshot(all_windows=True)
+                    if windows[0]['id'] != proof['window']:
+                        raise CaptureError('html_screenshot_target_unconfirmed', 'The addressed HTML window changed during capture.')
+                    anchor = windows[0]
+                    layers = [(rect, False) for rect in desktop.child_rectangles(proof['window'])]
+                    layers.extend((outside_border(w), desktop.opaque_rectangle(w))
+                                  for w in owned if w['id'] != anchor['id'] and w['mapped']
+                                  and not w['hidden'] and w['z'] > anchor['z'])
+                    canvas, _ = desktop.render([anchor])
+                finally:
+                    desktop.d.ungrab_server()
+                    desktop.d.sync()
+                if signature(desktop.snapshot()[:1]) != signature([anchor]):
+                    raise CaptureError('screenshot_window_changed', 'The addressed HTML window changed during capture.')
+                calibration = {}
+                try:
+                    region = html_region(canvas, proof, calibration=calibration)
+                except CaptureError as exc:
+                    if exc.code != 'html_screenshot_geometry_unavailable':
+                        raise
+                    time.sleep(.08)
+                    continue
+                region = visible_html_region(region, anchor['rect'][:2], layers)
+                png, meta = transform(canvas, request['scale'], False, region)
+                if calibration:
+                    meta['html_calibration'] = calibration
+                return dict(meta, ok=True, capture_complete=True, overlays=0, source='xcomposite',
+                            title=windows[0]['title'], png=base64.b64encode(png).decode('ascii'))
+            raise CaptureError('html_screenshot_geometry_unavailable', 'The HTML area could not be verified in this frame.')
         previous, previous_sig, stable_since = None, None, time.monotonic()
         while time.monotonic() - start < SETTLE_TIMEOUT:
             windows = desktop.snapshot()

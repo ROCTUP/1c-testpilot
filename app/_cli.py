@@ -22,7 +22,7 @@ def configure(argv=None):
 def main():
     configure()
     from server import main as run_server
-    run_server()
+    run_server(dedicated_process=True)
 
 
 if __name__ == '__main__':

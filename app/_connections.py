@@ -1,14 +1,14 @@
 """Connection ownership and request-local state. No 1C protocol or credentials here."""
 from collections.abc import MutableMapping
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 import os
-from pathlib import Path
 import math
 import socket
 import threading
 import time
 import uuid
+from _launch_config import database_key
 
 
 class ConnectionError(ValueError):
@@ -73,6 +73,39 @@ def client_connected(client):
     return getattr(client, 's', True) is not None and (sock is None or sock.fileno() != -1)
 
 
+def owns_launch(state):
+    return bool(state.get('launched_pid') or state.get('launched_process') is not None
+                or state.get('_isolated_process') is not None)
+
+
+def protocol_status(client):
+    if not client_connected(client):
+        return {'connected': False, 'pending_replies': None, 'protocol_state': 'disconnected'}
+    pending = getattr(client, '_pending', 0)
+    if getattr(client, '_pending_uncertain', False) or pending and not getattr(client, 'known_pending', lambda: False)():
+        return {'connected': True, 'pending_replies': None, 'protocol_state': 'uncertain'}
+    return {'connected': True, 'pending_replies': pending,
+            'protocol_state': 'awaiting_reply' if pending else 'connected'}
+
+
+def process_alive(state):
+    from _startup_diagnostics import running_owner
+    process = running_owner(state)
+    if process is None or state.get('launched_pid') is None:
+        return None
+    capture = state.get('_startup_capture')
+    guard = getattr(capture, 'owner_lock', None)
+    if guard is not None and not guard.acquire(blocking=False):
+        return None
+    try:
+        return process.poll() is None
+    except (OSError, RuntimeError):
+        return None
+    finally:
+        if guard is not None:
+            guard.release()
+
+
 class Connection:
     def __init__(self, host, port, base=None, user=None):
         self.id = 'c' + uuid.uuid4().hex[:16]
@@ -81,9 +114,14 @@ class Connection:
         self.state = empty_state()
         self.state['connection_id'] = self.id
         self.lock = threading.RLock()
+        # A worker can retire its own activity without waiting for unrelated
+        # connections' registry/interrupt operations.
+        self.transition = threading.RLock()
         self.starting = True
         self.active = None
         self.disconnect_cleanup = None
+        self.interrupting = False
+        self.deferred_cleanup = False
 
     def activity(self):
         active = self.active
@@ -92,14 +130,17 @@ class Connection:
                 'active_seconds': round(time.monotonic() - active[1], 3) if active else None}
 
     def info(self):
+        import _scenario_recording
         c = self.state.get('client')
         return {'connection_id': self.id, 'profile': self.state.get('profile'), 'host': self.host, 'port': self.port,
                 'base': self.base, 'user': self.user,
-                'version': getattr(c, 'platform_version', None),
-                'connected': client_connected(c), 'starting': self.starting,
-                'launched': bool(self.state.get('launched_pid')),
+                'version': getattr(c, 'platform_version', None) or self.state.get('_launch_version'),
+                **protocol_status(c), 'starting': self.starting,
+                'launched': owns_launch(self.state), 'process_alive': process_alive(self.state),
+                'startup_stage': self.state.get('_startup_stage'),
                 'desktop': self.state.get('desktop'),
-                'recording': bool(self.state.get('rec_active')), **self.activity()}
+                **({'screen_resolution': self.state['screen_resolution']} if self.state.get('screen_resolution') else {}),
+                'recording': bool(self.state.get('rec_active')), 'recording_status': _scenario_recording.status(self.state), **self.activity()}
 
 
 class Pool:
@@ -120,7 +161,8 @@ class Pool:
         return self.state.legacy if self.legacy is None else self.legacy
 
     def list(self):
-        with self.lock: return [c.info() for c in self.entries.values()]
+        with self.lock: entries = list(self.entries.values())
+        return [c.info() for c in entries]
 
     def reserve(self, host, port, *, launch=False, connection_id=None, base=None, user=None):
         """Reserve before network I/O; concurrent launches cannot take the same endpoint."""
@@ -131,9 +173,13 @@ class Pool:
                 if port is None:
                     for _ in range(20):
                         port = free_port()
-                        if not any((c.host, c.port) == ('127.0.0.1', port) for c in self.entries.values()): break
+                        if not any((c.host, c.port) == ('127.0.0.1', port) or c.state.get('_html_inspector_port') == port
+                                   for c in self.entries.values()): break
                     else: raise ConnectionError('port_in_use', 'No free test-client port could be allocated.')
             host, port = endpoint(host, port)
+            if host == '127.0.0.1' and port is not None and any(
+                    c.state.get('_html_inspector_port') == port for c in self.entries.values()):
+                raise ConnectionError('port_in_use', 'This local port is reserved for an HTML inspector.')
             if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
                 raise ConnectionError('invalid_port', 'port must be between 1 and 65535.')
             existing = next((c for c in self.entries.values() if (c.host, c.port) == (host, port)), None)
@@ -154,7 +200,7 @@ class Pool:
             self.entries[c.id] = c
             return c
 
-    def select(self, connection_id=None, refs=(), *, stop=False):
+    def select(self, connection_id=None, refs=(), *, stop=False, offline=False):
         with self.lock:
             selected = None
             if connection_id is not None:
@@ -179,9 +225,12 @@ class Pool:
             if len(owners) > 1 or (selected is not None and owners and selected not in owners):
                 raise ConnectionError('connection_mismatch', 'The supplied references and connection_id must belong to one connection.')
             if owners: selected = next(iter(owners))
-            if selected is not None: return selected
+            if selected is not None:
+                if offline and selected.starting:
+                    raise ConnectionError('connection_busy', 'This connection is still starting.')
+                return selected
             choices = [c for c in self.entries.values() if not c.starting and
-                       (c.state.get('client') is not None or (stop and c.state.get('launched_pid')))]
+                       (offline or c.state.get('client') is not None or (stop and owns_launch(c.state)))]
             if len(choices) == 1: return choices[0]
             if len(choices) > 1:
                 raise ConnectionError('connection_required', 'Several connections are available. Supply connection_id or an element ref.')
@@ -190,7 +239,7 @@ class Pool:
             return None
 
     @contextmanager
-    def use(self, connection, action=None, *, timeout=None):
+    def use(self, connection, action=None, *, timeout=None, queue_deadline=None):
         wait = self.wait_timeout if timeout is None else max(0, min(self.wait_timeout, timeout))
         if connection is None:
             if not self.legacy_lock.acquire(timeout=wait):
@@ -201,33 +250,67 @@ class Pool:
             finally:
                 self.legacy_lock.release()
             return
-        if not connection.lock.acquire(timeout=wait):
-            raise ConnectionError('connection_busy', 'The previous action is still running. Check list_connections or disconnect with force=true.',
-                                  connection_id=connection.id, queue_timeout=wait, **connection.activity())
+        def busy():
+            return ConnectionError('connection_busy', 'The previous action is still running. Check list_connections or disconnect with force=true.',
+                                   connection_id=connection.id, queue_timeout=wait, **connection.activity())
+
+        # For a bounded readiness admission acquire the registry first, but
+        # never wait on a busy connection while holding it. In particular, an
+        # expired registry wait must not lead to unbounded finally/cleanup
+        # under that same lock, or strand a forced-disconnect callback.
+        registry_held = False
+        if queue_deadline is None:
+            if not connection.lock.acquire(timeout=wait):
+                raise busy()
+        else:
+            while True:
+                remaining = queue_deadline - time.monotonic()
+                if remaining <= 0 or not self.lock.acquire(timeout=remaining):
+                    raise busy()
+                if connection.lock.acquire(blocking=False):
+                    registry_held = True
+                    break
+                self.lock.release()
+                time.sleep(max(0, min(.02, queue_deadline - time.monotonic())))
         previous = connection.active
         try:
-            with self.lock:
+            if not registry_held:
+                self.lock.acquire()
+            try:
                 if self.entries.get(connection.id) is not connection:
                     raise ConnectionError('connection_not_found', 'This connection has been closed. Use list_connections.')
-                if connection.disconnect_cleanup is not None:
-                    raise ConnectionError('connection_busy', 'Forced disconnection is finishing.',
-                                          connection_id=connection.id, **connection.activity())
-                if previous is None and action is not None:
-                    connection.active = (action, time.monotonic())
+                with connection.transition:
+                    if connection.disconnect_cleanup is not None:
+                        raise ConnectionError('connection_busy', 'Forced disconnection is finishing.',
+                                              connection_id=connection.id, **connection.activity())
+                    if previous is None:
+                        connection._passive_lease = None
+                    if previous is None and action is not None:
+                        connection.active = (action, time.monotonic())
+            finally:
+                self.lock.release()
             with self.state.bind(connection.state): yield
         finally:
-            with self.lock:
-                cleanup = connection.disconnect_cleanup if previous is None else None
-            try:
-                # Clear state only after the owning worker stops using it. Do not
-                # hold the whole pool while finalizing this connection's journal.
-                if cleanup is not None:
-                    with self.state.bind(connection.state): cleanup()
-            finally:
-                with self.lock:
-                    if cleanup is not None: connection.disconnect_cleanup = None
+            with connection.transition:
+                # If interrupt() is still doing OS/HTML housekeeping, the
+                # forcing thread will acquire this now-idle connection and
+                # finish cleanup itself. Never wait for that housekeeping from
+                # a completed readiness reader.
+                cleanup = (connection.disconnect_cleanup if previous is None and not connection.interrupting
+                           and not connection.deferred_cleanup else None)
+                if cleanup is None:
                     connection.active = previous
                     connection.lock.release()
+            if cleanup is not None:
+                try:
+                    # Clear state only after the owning worker stops using it.
+                    # Neither registry nor transition is held during cleanup.
+                    with self.state.bind(connection.state): cleanup()
+                finally:
+                    with connection.transition:
+                        connection.disconnect_cleanup = None
+                        connection.active = previous
+                        connection.lock.release()
 
     def force_disconnect(self, connection, cleanup):
         if connection is None:
@@ -235,25 +318,80 @@ class Pool:
         with self.lock:
             if self.entries.get(connection.id) is not connection:
                 raise ConnectionError('connection_not_found', 'This connection has been closed.')
-            activity = connection.activity()
-            c = connection.state.get('client')
-            acquired = connection.lock.acquire(blocking=False)
-            try:
+            with connection.transition:
+                activity = connection.activity()
+                c = connection.state.get('client')
+                if connection.disconnect_cleanup is not None:
+                    raise ConnectionError('connection_busy', 'Forced disconnection is already finishing.',
+                                          connection_id=connection.id, **activity)
+                acquired = connection.lock.acquire(blocking=False)
                 if not acquired and (c is None or not hasattr(c, 'interrupt')
                                      or activity['active_action'] in ('connect', 'launch_client')):
                     raise ConnectionError('connection_busy', 'The running action has no interruptible connection yet.',
                                           connection_id=connection.id, **activity)
-                if c is not None and hasattr(c, 'interrupt'):
-                    c.interrupt()
                 connection.disconnect_cleanup = cleanup
-            except BaseException:
+                connection.interrupting = True
+                passive_owner = getattr(connection, '_passive_lease', None) is not None
+                connection.deferred_cleanup = not acquired and (
+                    activity['active_action'] == 'wait_client_ready' or
+                    passive_owner)
+        # The reservation above prevents another command from entering. The
+        # potentially slow interrupt need not hold any registry/transition lock.
+        try:
+            if c is not None and hasattr(c, 'interrupt'):
+                c.interrupt()
+        except BaseException:
+            with connection.transition:
+                connection.interrupting = False
+                connection.disconnect_cleanup = None
+                connection.deferred_cleanup = False
                 if acquired: connection.lock.release()
-                raise
+            raise
+        with connection.transition:
+            connection.interrupting = False
+            if not acquired:
+                acquired = connection.lock.acquire(blocking=False)
+            deferred = not acquired and connection.deferred_cleanup
+            if acquired:
+                connection.deferred_cleanup = False
+            # If the old worker has not returned, its finally owns cleanup.
+        if deferred:
+            # An explicit bounded reader is already finished with native I/O
+            # when it returns. The force command, not that reader, owns the
+            # potentially slower registry/receipt cleanup after its lock drops.
+            def finish_when_idle():
+                with connection.lock:
+                    try:
+                        with self.state.bind(connection.state): cleanup()
+                    except Exception:
+                        import logging
+                        logging.getLogger(__name__).warning('Deferred forced-disconnect cleanup failed; retry disconnect.')
+                    finally:
+                        with connection.transition:
+                            connection.disconnect_cleanup = None
+                            connection.deferred_cleanup = False
+            context = copy_context()
+            try:
+                threading.Thread(target=context.run, args=(finish_when_idle,), daemon=True).start()
+            except RuntimeError:
+                if passive_owner:
+                    # A bounded passive lease never owns teardown. If no
+                    # cleanup thread can be started, this force command must
+                    # wait for the interrupted reader and finish the cleanup.
+                    connection.lock.acquire()
+                    with connection.transition:
+                        connection.deferred_cleanup = False
+                    acquired = True
+                else:
+                    # Legacy Pool.use releases can take over the cleanup.
+                    with connection.transition:
+                        connection.deferred_cleanup = False
+                        acquired = connection.lock.acquire(blocking=False)
         if acquired:
             try:
                 with self.state.bind(connection.state): cleanup()
             finally:
-                with self.lock:
+                with connection.transition:
                     connection.disconnect_cleanup = None
                     connection.lock.release()
         return {'ok': True, 'connection_id': connection.id, 'connected': False,
@@ -265,7 +403,9 @@ class Pool:
         if connection is None: return
         with self.lock:
             connection.starting = False
-            if connection.state.get('client') is None and not connection.state.get('launched_pid'):
+            if connection.state.get('client') is None and not owns_launch(connection.state):
+                import _scenario_recording
+                _scenario_recording.dispose_state(connection.state)
                 self.entries.pop(connection.id, None)
 
     def close(self):
@@ -273,6 +413,10 @@ class Pool:
         failures = []
         for connection in entries:
             with connection.lock:
+                with connection.transition:
+                    if connection.disconnect_cleanup is not None:
+                        failures.append(OSError('Forced disconnection is still finishing.'))
+                        continue
                 c = connection.state.get('client')
                 if c is not None:
                     try: c.close()
@@ -283,23 +427,36 @@ class Pool:
                     except Exception as exc:
                         failures.append(exc)
                         continue
+                observer = connection.state.get('_desktop_opens')
+                if observer is not None:
+                    observer.close()
+                capture = connection.state.get('_startup_capture')
+                if capture is not None:
+                    capture.release()
+                    if isolated is not None and not capture.stopped_cleanup():
+                        failures.append(OSError('Could not release startup output.'))
+                        continue
+                import _scenario_recording
+                _scenario_recording.dispose_state(connection.state)
                 connection.state.clear()
                 with self.lock: self.entries.pop(connection.id, None)
         legacy = self.legacy_state()
         isolated = legacy.get('_isolated_process')
-        if isolated is not None:
+        observer = legacy.get('_desktop_opens')
+        if isolated is not None or observer is not None or legacy.get('_startup_capture') is not None:
             try:
-                isolated.close()
+                if isolated is not None: isolated.close()
+                if observer is not None: observer.close()
                 c = legacy.get('client')
                 if c is not None: c.close()
+                capture = legacy.get('_startup_capture')
+                if capture is not None:
+                    capture.release()
+                    if isolated is not None and not capture.stopped_cleanup():
+                        raise OSError('Could not release startup output.')
                 legacy.clear()
                 legacy.update(empty_state())
             except Exception as exc: failures.append(exc)
         if failures:
-            raise OSError('Could not release an isolated client: %s' % failures[0])
-
-
-def database_key(base, server=False):
-    if server:
-        return 'server:' + base.strip().replace('/', '\\').casefold()
-    return 'file:' + os.path.normcase(str(Path(base).expanduser().resolve()))
+            from _startup_diagnostics import safe_error
+            raise OSError('Could not release an isolated client: %s' % safe_error(failures[0]))

@@ -6,7 +6,7 @@ import json
 import sys
 
 from _screenshots import CaptureError, validate_options
-from _screenshot_image import MAX_PIXELS, transform
+from _screenshot_image import MAX_PIXELS, html_region, transform
 
 
 def intersects(a, b):
@@ -16,7 +16,7 @@ def intersects(a, b):
 def plan_layers(windows, anchor):
     layers = [w for w in windows if w['pid'] == anchor['pid'] and w['visible']
               and w['z'] < anchor['z'] and w['rect'][2] - w['rect'][0] >= 16
-              and w['rect'][3] - w['rect'][1] >= 16 and not w['cloaked']]
+              and w['rect'][3] - w['rect'][1] >= 16 and not w['cloaked'] and not w.get('input_indicator')]
     # Include all relevant popups, also ones extending beyond the base window.
     layers = [w for w in layers if w['root'] == anchor['root'] or intersects(w['rect'], anchor['rect'])]
     return sorted(layers, key=lambda w: w['z'], reverse=True)
@@ -108,9 +108,14 @@ def capture_windows(request):
         tid, pid = win32process.GetWindowThreadProcessId(hwnd)
         cloaked = wintypes.DWORD()
         dwm.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
+        input_indicator=False
+        if pid==request['pid'] and gui.GetClassName(hwnd) in ('UAC Input Indicator','UAC_InputIndicatorOverlayWnd'):
+            style=gui.GetWindowLong(hwnd,-16)&0xffffffff
+            input_indicator=(not gui.GetWindowText(hwnd) and not gui.GetWindow(hwnd,4)
+                             and bool(style&0x80000000) and style&0x00c00000==0)
         windows.append(dict(hwnd=hwnd, tid=tid, pid=pid, z=len(windows), rect=gui.GetWindowRect(hwnd),
                             visible=bool(gui.IsWindowVisible(hwnd)), cloaked=bool(cloaked.value),
-                            root=gui.GetAncestor(hwnd, 3)))
+                            root=gui.GetAncestor(hwnd, 3),input_indicator=input_indicator))
     gui.EnumWindows(collect, None)
     own = [w for w in windows if w['pid'] == request['pid'] and w['visible'] and not w['cloaked']]
     if not own:
@@ -142,6 +147,23 @@ def capture_windows(request):
     if gui.IsIconic(anchor['hwnd']):
         raise CaptureError('screenshot_window_minimized', 'The 1C window is minimized. Restore it before taking a screenshot.')
     layers = plan_layers(windows, anchor)
+    proof = request.get('html_proof')
+    if proof is not None:
+        if anchor['hwnd'] != proof['window']:
+            raise CaptureError('html_screenshot_target_unconfirmed', 'The addressed HTML window changed during capture.')
+        # Inspect other windows after locating the HTML region. A tooltip on the
+        # opposite side of the window must not prevent an otherwise clean crop.
+        layers = []
+    def child_windows():
+        found = {}
+        def child(hwnd, _):
+            if gui.IsWindowVisible(hwnd):
+                found[hwnd] = (gui.GetParent(hwnd), gui.GetClassName(hwnd), gui.GetWindowRect(hwnd))
+            return True
+        gui.EnumChildWindows(anchor['hwnd'], child, None)
+        return found
+
+    children = child_windows() if proof is not None else None
     rects = [anchor['rect']] + [w['rect'] for w in layers]
     frame = (min(r[0] for r in rects), min(r[1] for r in rects), max(r[2] for r in rects), max(r[3] for r in rects))
     width, height = frame[2] - frame[0], frame[3] - frame[1]
@@ -174,7 +196,7 @@ def capture_windows(request):
                 return None if all(lo == hi for lo, hi in img.getextrema()) else img
 
             # Prefer actual visible pixels: this also includes GPU-rendered choice lists.
-            if not request.get('isolated') and screen_unobstructed(w, windows, desktop):
+            if proof is None and not request.get('isolated') and screen_unobstructed(w, windows, desktop):
                 if gdi.BitBlt(dst, 0, 0, rw, rh, screen, rect[0], rect[1], 0x00CC0020 | 0x40000000):
                     img = pixels()
                     if img is not None:
@@ -216,12 +238,38 @@ def capture_windows(request):
         raise CaptureError('screenshot_window_changed', 'Windows changed during capture. Take another screenshot.')
     if process.create_time() != request['created']:
         raise CaptureError('screenshot_client_changed', 'The 1C process changed during capture.')
-    png, metadata = transform(canvas, request['scale'], request['grid'], request['region'])
+    region = request['region']
+    calibration = {}
+    if proof is not None:
+        region = html_region(canvas, proof, calibration=calibration)
+        if children != child_windows():
+            raise CaptureError('screenshot_window_changed', 'The native controls changed during HTML capture.')
+        x, y = frame[0]+region[0], frame[1]+region[1]
+        selected = (x, y, x+region[2], y+region[3])
+        if any(w['hwnd'] != anchor['hwnd'] and w['pid'] == request['pid'] and w['visible']
+               and not w['cloaked'] and w['z'] < anchor['z'] and intersects(w['rect'], selected) for w in windows):
+            raise CaptureError('html_screenshot_geometry_unavailable', 'Another 1C window overlaps the HTML area.')
+        views = [hwnd for hwnd, (_, kind, rect) in children.items() if kind == 'WebViewWindowClass'
+                 and rect[0] <= selected[0] and rect[1] <= selected[1]
+                 and rect[2] >= selected[2] and rect[3] >= selected[3]]
+        if len(views) != 1:
+            raise CaptureError('html_screenshot_geometry_unavailable', 'The HTML area has no unique native viewport.')
+        path = set()
+        hwnd = views[0]
+        while hwnd in children and hwnd not in path:
+            path.add(hwnd)
+            hwnd = children[hwnd][0]
+        if hwnd != anchor['hwnd'] or any(h not in path and intersects(rect, selected)
+                                         for h, (_, _, rect) in children.items()):
+            raise CaptureError('html_screenshot_geometry_unavailable', 'Another native control overlaps the HTML area.')
+    png, metadata = transform(canvas, request['scale'], request['grid'], region)
     metadata.update(ok=True, capture_complete=not missing, title=gui.GetWindowText(anchor['hwnd']),
                     overlays=len(layers), source='screen' if sources == {'screen'} else 'composite')
     if missing:
         metadata['warning'] = 'Some popup windows could not be captured. The image is incomplete.'
         metadata['missing_windows'] = missing
+    if calibration:
+        metadata['html_calibration'] = calibration
     return dict(metadata, png=base64.b64encode(png).decode('ascii'))
 
 

@@ -1,17 +1,19 @@
 """User-owned YAML connection profiles. No process or connection state."""
 from contextvars import ContextVar
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath, PurePosixPath
 import re
 
 import yaml
+import _launch_config
 
 
 PASSWORD = ContextVar('testpilot_profile_password', default=None)
 MAX_BYTES = 1024 * 1024
 LAUNCH = {'base', 'port', 'server', 'user', 'password', 'password_env', 'version',
-          'exe', 'extra_args', 'wait', 'connect', 'desktop', 'code_epf'}
-CONNECT = {'host', 'port', 'version'}
+          'exe', 'extra_args', 'wait', 'connect', 'desktop', 'code_epf', 'html_console_history', 'external_open_mode',
+          'noninteractive_startup', 'screen_resolution', 'client_files_dir'}
+CONNECT = {'host', 'port', 'version', 'client_files_dir'}
 
 
 class ProfileError(ValueError):
@@ -57,7 +59,7 @@ def validate(name, config):
     if action == 'connect' and 'port' not in config:
         invalid(name, 'provide base for launch_client, or port and optional host for connect.')
     for key, value in config.items():
-        if key in ('server', 'connect'):
+        if key in ('server', 'connect', 'html_console_history', 'noninteractive_startup'):
             valid = type(value) is bool
         elif key == 'port':
             valid = type(value) is int and 1 <= value <= 65535
@@ -65,6 +67,9 @@ def validate(name, config):
             valid = type(value) is int and value > 0
         elif key == 'extra_args':
             valid = isinstance(value, list) and all(isinstance(v, str) and '\0' not in v for v in value)
+        elif key == 'screen_resolution':
+            from _window_geometry import valid_resolution
+            valid = valid_resolution(value)
         else:
             valid = isinstance(value, str) and '\0' not in value
             if key not in ('password', 'user', 'description'):
@@ -77,6 +82,22 @@ def validate(name, config):
         invalid(name, 'password_env must be an environment variable name.')
     if 'desktop' in config and config['desktop'] not in ('default', 'isolated'):
         invalid(name, 'desktop must be default or isolated.')
+    if 'client_files_dir' in config:
+        root=config['client_files_dir']
+        windows=PureWindowsPath(root)
+        posix=PurePosixPath(root)
+        if not ((windows.is_absolute() and re.fullmatch(r'[A-Za-z]:',windows.drive)) or
+                (posix.is_absolute() and not root.startswith('//') and '\\' not in root)):
+            invalid(name,'client_files_dir must be an absolute ordinary client path.')
+        if any(part in ('.','..') for part in re.split(r'[/\\]',root)):
+            invalid(name,'client_files_dir cannot contain traversal components.')
+    if config.get('external_open_mode', 'forward') not in ('forward', 'record', 'open', 'auto'):
+        invalid(name, 'external_open_mode must be forward, record, open or auto.')
+    if action == 'launch_client':
+        try:
+            _launch_config.validate_launch(config['base'], config.get('server', False), config.get('extra_args'))
+        except _launch_config.ConfigError as exc:
+            invalid(name, str(exc))
     return action
 
 
@@ -110,7 +131,8 @@ def load():
 def paths(config, directory, explicit=()):
     result = dict(config)
     for key in ('base', 'exe', 'code_epf'):
-        if key not in result or key in explicit or (key == 'base' and result.get('server', False)):
+        if key not in result or key in explicit or (key == 'base' and
+                _launch_config.BaseSpec(result[key], result.get('server', False)).mode != 'file'):
             continue
         path = Path(result[key]).expanduser()
         result[key] = str(path if path.is_absolute() else (directory / path).absolute())
@@ -123,8 +145,10 @@ def listing():
     for name, config in profiles.items():
         config = paths(config, path.parent)
         action = 'launch_client' if 'base' in config else 'connect'
+        base = (_launch_config.BaseSpec(config['base'], config.get('server', False)).display
+                if action == 'launch_client' else None)
         result.append(dict(name=name, description=config.get('description', ''), action=action,
-                           base=config.get('base'), user=config.get('user'),
+                           base=base, user=config.get('user'),
                            host=config.get('host', '127.0.0.1'), port=config.get('port'),
                            version=config.get('version'),
                            desktop=config.get('desktop', 'default') if action == 'launch_client' else None))
@@ -155,11 +179,27 @@ def resolve(action, arguments):
             raise ProfileError('profile_password_unavailable', f'Environment variable {variable!r} is not set.')
         merged['password'] = os.environ[variable]
     merged.update(explicit)
+    # File access is a trusted property of the profile, not of whatever
+    # different endpoint happens to be chosen via an explicit override.
+    if 'client_files_dir' in merged:
+        defaults={'host':'127.0.0.1','server':False,'desktop':'default','connect':True,
+                  'extra_args':[],'noninteractive_startup':False}
+        identity={'host','port','base','server','user','password','exe','extra_args','desktop',
+                  'version','code_epf','connect','noninteractive_startup'}
+        if any(k in identity and v!=config.get(k,defaults.get(k)) for k,v in explicit.items()):
+            merged.pop('client_files_dir',None)
+    if action == 'launch_client':
+        try:
+            _launch_config.validate_launch(merged['base'], merged.get('server', False), merged.get('extra_args'))
+        except _launch_config.ConfigError as exc:
+            invalid(name, str(exc))
     return paths(merged, path.parent, explicit), name
 
 
 def redact(value, *, diagnostic=True):
     """Mask credentials in diagnostic text, preserving IDs and structured values."""
+    if _launch_config.REDACTOR.get() is not None:
+        return _launch_config.redact(value)
     password = PASSWORD.get()
     if not password:
         return value

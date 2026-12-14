@@ -109,6 +109,27 @@ def next_table_row(adapter, table):
     return bool(adapter.action('get_selected_rows', table)['rows'])
 
 
+def readonly_table(adapter,table):
+    try:
+        return adapter.action('is_readonly',table).get('readonly') is True
+    except Failure as exc:
+        if adapter.platform_refusal(exc):return False
+        raise
+
+
+def verified_count(adapter,table,count):
+    try:
+        result=adapter.action('check_row_count',table,scope='all',expected_count=count,timeout=0)
+    except Failure as exc:
+        if exc.result.get('code') in ('check_failed','check_timeout') and exc.result.get('matched') is False:
+            raise Failure('assertion_failed','The number of rows differs from the expected count.',
+                          expected_rows=count,actual_rows=exc.result.get('row_count')) from exc
+        raise
+    if result.get('matched') is not True:
+        raise Failure('table_end_unavailable','The safe row count could not be confirmed.')
+    return count
+
+
 def check_table(adapter, text, parameters=None, options=None, source=None):
     if parameters is None: parameters = Structure()
     if not isinstance(parameters, Structure):
@@ -138,22 +159,31 @@ def check_table(adapter, text, parameters=None, options=None, source=None):
     def tick():
         host = adapter.host
         host.tick(host.location['path'], host.location['line'])
-    count = adapter.action('read_rows', table, max_rows=0).get('row_count')
+    readonly=readonly_table(adapter,table)
+    observed=None
+    if readonly:
+        count=adapter.action('read_rows', table, max_rows=0).get('row_count')
+    else:
+        observed=adapter.host.ordered_table_rows(table.data['key'],table.data.get('handle'),[obj['name'] for obj in selected])
+        count=observed.get('row_count')
+        if not isinstance(observed.get('rows'),list) or len(observed['rows'])!=count:
+            raise Failure('table_state_unavailable','The complete ordered table is unavailable.')
     if type(count) is not int or count < 0:
         raise Failure('table_state_unavailable', 'The table row count is unavailable.')
-    if count: adapter.action('goto_first_row', table)
+    if count and readonly: adapter.action('goto_first_row', table)
     # More than one selected row proves multiple selection works. A single
     # selected row does not tell us whether the table itself has only one row.
-    single_selection = count == 1
+    single_selection = readonly and count == 1
     for row in range(len(body) if single_selection else min(count, len(body))):
-        if row:
+        if row and readonly:
             if single_selection:
                 if not next_table_row(adapter, table):
                     raise Failure('assertion_failed', f'Table {selector!r}: expected {len(body)} rows, got {row}.',
                                   expected_rows=len(body), actual_rows=row)
             else: adapter.action('goto_next_row', table)
         for col, obj in enumerate(selected):
-            actual = adapter.action('get_cell_text', table, column=obj['name']).get('text')
+            actual = (adapter.action('get_cell_text', table, column=obj['name']).get('text') if readonly
+                      else observed['rows'][row].get(obj['name']))
             if not isinstance(actual, str): raise Failure('table_state_unavailable', 'The table cell text is unavailable.')
             actual = plain_cell_text(actual)
             from compatible_scenarios.tester.regional import format_for
@@ -246,24 +276,39 @@ def get_table_content(adapter, name, source=None):
     separators = number_separators(adapter)
     table = adapter.field(name, source, 'table')
     adapter.finish_row(table)
-    adapter.action('goto_first_row', table)
-    adapter.action('select_all_rows', table)
-    rows = adapter.action('get_selected_rows', table)['rows']
+    readonly=readonly_table(adapter,table)
+    observed = {}
+    if readonly:
+        adapter.action('goto_first_row', table)
+        adapter.action('select_all_rows', table)
+        rows = adapter.action('get_selected_rows', table)['rows']
+    else:
+        observed=adapter.action('read_rows',table,max_rows=100)
+        rows=observed.get('rows')
+        count=observed.get('row_count')
+        if not isinstance(rows,list) or type(count) is not int or count!=len(rows) or observed.get('truncated'):
+            raise Failure('table_end_unavailable','The complete table could not be read within 100 rows.')
+        verified_count(adapter,table,count)
     if len(rows) > 100: raise Failure('table_too_large', 'GetTableContent supports at most 100 rows.')
     if not rows: return []
     columns = adapter.action('find_objects', table, root_key=table.data['key'], cls='EditField')['objects']
     if not columns: raise Failure('table_state_unavailable', 'The table columns could not be read.')
     titles = [column.get('title') for column in columns]
     ambiguous = {title for title in titles if titles.count(title)>1}
+    repaired = {entry.get('name'):entry for entry in observed.get('column_details',[])}
     result = []
     def append(row):
         adapter.host.tick(**adapter.host.location)
         data = Structure()
         for column in columns:
             title, key = column.get('title'), column.get('name')
-            if title in ambiguous and title in row:
-                raise Failure('ambiguous_columns', 'Selected rows cannot distinguish columns with identical titles.')
-            value = row.get(title)
+            detail = repaired.get(key)
+            if detail and detail.get('shared_group'):
+                raise Failure('ambiguous_columns', 'A shared displayed cell does not identify separate column values.')
+            if title in ambiguous and title and (title in row or detail is not None and detail.get('column_key') is not None):
+                if not detail or detail.get('column_key') not in row:
+                    raise Failure('ambiguous_columns', 'Selected rows cannot distinguish columns with identical titles.')
+            value = row.get(detail['column_key'] if detail else title)
             if not key or (value is not None and not isinstance(value, str)):
                 raise Failure('table_state_unavailable', f'Column {key!r} could not be read.')
             # The platform omits some columns even when CurrentVisible is true.
@@ -273,7 +318,7 @@ def get_table_content(adapter, name, source=None):
                 value = number_value(value, separators)
             data[key] = Structure(Title=title, Value=value)
         result.append(data)
-    if len(rows) > 1:
+    if not readonly or len(rows) > 1:
         for row in rows: append(row)
     else:
         # Single-selection tables need navigation. Never use equal cell texts

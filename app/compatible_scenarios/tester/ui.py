@@ -95,7 +95,15 @@ class Adapter:
             if action != 'find_objects':
                 kw.update(key=obj.data['key'])
                 if action not in ('close_window', 'get_child_objects'): kw['handle'] = obj.data.get('handle')
-        result = self.host.action(action, **kw)
+        if obj is not None and obj.data.get('class') == 'Group' and action in ('expand','collapse'):
+            from _minor_ui import NATIVE_FORM_GROUP
+            token = NATIVE_FORM_GROUP.set(True)
+            try:
+                result = self.host.action(action, **kw)
+            finally:
+                NATIVE_FORM_GROUP.reset(token)
+        else:
+            result = self.host.action(action, **kw)
         if action == 'close_window' and result.get('ok') is True:
             closed = result.get('closed') or kw.get('key')
             if closed: self.remember_closed_window(closed)
@@ -411,12 +419,13 @@ class Adapter:
                 raise Failure('scenario_failed', 'Clear requires at least one field name.')
             for field in names:
                 obj = self.field(field, source, kind)
-                self.action('activate', obj)
-                editing = self.begin_row(obj)
                 if obj.data.get('type') == 'ViewStatusRepresentation':
                     items = self.action('get_view_status_item_texts', obj)['items']
                     for index in reversed(range(len(items))): self.action('delete_view_status_item', obj, index=index)
-                else: self.action('clear', obj)
+                    continue
+                self.action('activate', obj)
+                editing = self.begin_row(obj)
+                self.action('clear', obj)
                 self.finish_owned_row(editing)
             return obj
         if name == 'connect':

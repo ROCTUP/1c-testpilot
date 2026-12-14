@@ -4,14 +4,23 @@
 Пайплайн: intro -> при необходимости NTLM -> сессия -> бинарные команды.
 Кадры собираются программно (build_frame): голова + ключ + хвост, подстановка GUID сессии.
 """
-import socket, re, base64, uuid, struct, time, os
+import socket, re, base64, uuid, struct, time, os, sys
+import getpass
 import select
 import threading
+from contextvars import ContextVar
+from typing import NamedTuple
 if os.name == 'nt':
     import sspi, sspicon, win32security
 else:
     sspi = sspicon = win32security = None
 from _collection import decode_collection, object_handles, _string_layout
+from guids import GET_ACTIVE_WINDOW, SET_FILE_DIALOG_RESULT, CLEAR_FILE_DIALOG_RESULT, GET_PERFORMANCE
+import guids as G
+import _protocol_stats
+
+PERF_MIDDLE = b'\xe1\x82\xcb\x55'
+PERF_CLEAR = b'\xe2\x82\xcb\x55'
 
 TR = bytes.fromhex('6653b2a6')
 _WIRE_ESCAPE = bytes.fromhex('6552b1a5')
@@ -19,8 +28,84 @@ TOK_GUID = b'671507fd-50a9-4b63-b70e-58b3d364f48f'
 SESS_BLOCK = b'3ace6d91-51bb-4344-9388-c8105ad4ad11'
 NETWORK_GREETING = bytes.fromhex('53f5c61a7b')
 KEEPALIVE = bytes.fromhex('214754b3')
+COMMAND_OBSERVERS = ContextVar('command_observers', default=())
+REPLY_OBSERVERS = ContextVar('reply_observers', default=())
+SCENARIO_WITNESSES = ContextVar('scenario_command_witnesses', default=())
+ACTION_PREFLIGHT = ContextVar('action_preflight', default=None)
+READ_BUDGETS = ContextVar('observation_read_budgets', default=())
+STRICT_COMPOSITION = ContextVar('strict_ui_composition', default=False)
+DEFER_TRANSPORT_CLEANUP = ContextVar('defer_transport_cleanup', default=False)
+UI_COMPOSITION = ContextVar('ui_composition', default=None)
+FILE_QUEUE_EXPLICIT = ContextVar('explicit_file_dialog_command', default=False)
+FILE_QUEUE_RESERVE = ContextVar('reserve_file_dialog_queue', default=False)
+WINDOW_STARTUP_READ = ContextVar('verified_startup_window_read', default=None)
+WINDOW_STARTUP_ERRORS = frozenset({
+    'Ошибка подключения к клиенту тестирования. Отсутствует подходящий клиент тестирования.',
+    'Cannot connect to the test client. Cannot find a test client with matching version and ID.',
+})
+_FILE_QUEUE_READ_MOVES = frozenset({G.GOTO_ROW, G.GOTO_FIRST_ROW, G.GOTO_LAST_ROW,
+                                  G.GOTO_NEXT_ROW, G.GOTO_PREVIOUS_ROW})
+
+
+class TemporaryFileAnswerPending(RuntimeError):
+    code = 'file_dialog_answer_pending'
+
+    def __init__(self):
+        super().__init__('Clear the temporary file dialog answer before another UI action.')
+
+    def result(self):
+        return dict(ok=False, code=self.code, error=str(self), suggested_action='clear_file_dialog_result')
+
+
+class UnsettledAction(ConnectionError):
+    """An action phase was possibly accepted without a confirmed commit."""
+    def __init__(self):
+        super().__init__('A previous UI action is unresolved. Start a new client or reconnect to a proven new session; verify its effect separately.')
+
+    def result(self):
+        return dict(ok=False, code='ui_action_unsettled', error=str(self),
+                    suggested_action='connect', reconnect_required=True)
+
+
+def check_composition(client):
+    """A verified UI composition must not resume after a lost reply."""
+    if client is not None and vars(client).get('_ui_action_unsettled'):
+        raise UnsettledAction()
+    if not STRICT_COMPOSITION.get():
+        return
+    if (getattr(client, '_pending', 0) or getattr(client, '_pending_uncertain', False)
+            or getattr(client, '_interrupted', False)):
+        raise ConnectionError('The previous command reply is unresolved. No further UI command was sent.')
+    deadline = getattr(client, '_io_deadline', None)
+    if deadline is not None and time.monotonic() >= deadline:
+        raise CommandNotSentTimeout('The UI composition deadline expired before sending the next command.')
+    scope = UI_COMPOSITION.get()
+    if scope is not None:
+        scope.guard_transport(client)
 
 # ---------- кодек значений ----------
+def decode_exception_message(raw):
+    """Read the message following the two GUIDs in a 1C exception reply."""
+    if raw[:2] != b'\x43\x95' or not raw.endswith(TR):
+        return None
+    if raw[18:20] == b'\xc0\x55':
+        offset = 36
+    elif raw[18:19] == b'\xd5':
+        offset = 35
+    else:
+        return None
+    layout = _string_layout(raw, offset)
+    if layout is None:
+        return None
+    header, size, encoding = layout
+    if size > 4096 or offset + size > len(raw) - len(TR):
+        return None
+    try:
+        return raw[offset + header:offset + size].decode(encoding)
+    except UnicodeDecodeError:
+        return None
+
+
 def enc_int(n):
     if 0 <= n <= 0xff:   return b'\x8b' + struct.pack('<B', n)
     if 0 <= n <= 0xffff: return b'\x8d' + struct.pack('<H', n)
@@ -277,33 +362,43 @@ def dec_attachments(middle):
     p = middle.find(b'\xcb\x23\x95' + _STRUCT_TYPE)
     if p < 0:
         return {}
+    return _attachment_map(middle, p + 3 + len(_STRUCT_TYPE), strict=False)
+
+
+def _attachment_map(middle, i, *, strict):
     out = {}
-    i = p + 3 + len(_STRUCT_TYPE)
+    invalid = None if strict else out
     if i >= len(middle):
-        return out
+        return invalid
     tag = middle[i]
     if 0xc1 <= tag <= 0xca:
         count, i = tag - 0xc1, i + 1
     elif tag in (0xcb, 0xcd, 0xcf):
         width = {0xcb: 1, 0xcd: 2, 0xcf: 4}[tag]
         if i + 1 + width > len(middle):
-            return out
+            return invalid
         count = int.from_bytes(middle[i + 1:i + 1 + width], 'little')
         i += 1 + width
     else:
-        return out
+        return invalid
     mark = b'\x4b\x53'
-    for _ in range(count):
-        q = middle.find(mark, i)
+    for index in range(count):
+        if strict:
+            separator = b'\xc0' if index == 0 else b'\x20\x20\x20\xe0'
+            if not middle.startswith(separator + mark, i):
+                return None
+            q = i + len(separator)
+        else:
+            q = middle.find(mark, i)
         if q < 0:
-            break
+            return invalid
         size, name = _text_at(middle, q + 2, compact=False)
         if not size:
-            break
+            return invalid
         j = q + 2 + size
         picture = b'\xeb\x23\x95' + _PICTURE_TYPE + b'\xc2\xc1'
         if not middle.startswith(picture, j):
-            break
+            return invalid
         i = j + len(picture)
         chunks = []
         # 1C returns large pictures as adjacent 9b strings, usually 16 KiB each.
@@ -311,12 +406,16 @@ def dec_attachments(middle):
         while i < len(middle) and middle[i] in (0x9a, 0x9b, 0x9c):
             layout = _string_layout(middle, i)
             if layout is None or i + layout[1] > len(middle):
-                return out
+                return invalid
             prefix, size, _ = layout
             chunks.append(middle[i + prefix:i + size])
             i += size
+        if strict and (not chunks or name in out):
+            return None
         if chunks:
             out[name] = b''.join(chunks)
+    if strict and middle[i:].strip(b' '):
+        return None
     return out
 
 def mk_date(year, month, day):
@@ -444,7 +543,10 @@ def result_end(raw):
     return -1
 
 
-def _reply_status_offset(raw, method_guid=None):
+_ANY_RECEIVER = object()
+
+
+def _reply_status_offset(raw, method_guid=None, *, expected_receiver=_ANY_RECEIVER):
     """Locate the reply body by consuming the envelope, including both binary GUIDs."""
     if not raw.startswith(b'\x42') or not raw.endswith(TR) or len(raw) < 50:
         return None
@@ -468,16 +570,30 @@ def _reply_status_offset(raw, method_guid=None):
     size = 1 if raw[p] == 0x81 else value_size(raw, p)
     if not size or p + size >= len(raw) - 4:
         return None
+    if expected_receiver is not _ANY_RECEIVER:
+        if raw[p] == 0x81:
+            receiver = None
+        else:
+            layout = _string_layout(raw, p)
+            if layout is None or layout[1] != size:
+                return None
+            header, length, encoding = layout
+            try:
+                receiver = raw[p+header:p+length].decode(encoding)
+            except UnicodeError:
+                return None
+        if receiver != expected_receiver:
+            return None
     return p + size
 
 
-def decode_operation_status(raw, method_guid=None):
+def decode_operation_status(raw, method_guid=None, *, expected_receiver=_ANY_RECEIVER):
     """Status immediately after the receiver in a complete method-reply envelope.
 
     A 0x42 frame acknowledges the RPC; its status can still reject the operation.
     Do not search payload text for status bytes: field values may contain any bytes.
     """
-    p = _reply_status_offset(raw, method_guid)
+    p = _reply_status_offset(raw, method_guid, expected_receiver=expected_receiver)
     if p is None:
         return None
     tag = raw[p]
@@ -488,6 +604,19 @@ def decode_operation_status(raw, method_guid=None):
     if width and p + 1 + width <= len(raw) - 4:
         return int.from_bytes(raw[p+1:p+1+width], 'little')
     return None
+
+
+def _strict_commit_ack(raw):
+    """The short, receiver-less commit reply in native 8.3/8.5 captures."""
+    if not raw.startswith(b'\x42') or not raw.endswith(TR) or len(raw) < 11:
+        return False
+    if not 0x81 <= raw[1] < 0x90:
+        return False
+    size = 1 if raw[1] <= 0x8a else value_size(raw, 1)
+    if not size:
+        return False
+    tail = raw[1+size:-len(TR)]
+    return tail == b'\x84\x83\x81\x81\x81\xa3'
 
 
 def empty_current_form_item(raw):
@@ -527,10 +656,40 @@ class CommandNotSentTimeout(TimeoutError):
     """The local deadline expired before any bytes of the command were sent."""
 
 
+class ResyncError(RuntimeError):
+    """A response to an earlier command did not arrive within the resync timeout."""
+
+
+class UncertainReply(ConnectionError):
+    """A frame was consumed, but its correspondence to the request is unknown."""
+
+
+class ReplyWitness(NamedTuple):
+    socket: object
+    method: str
+    receiver: str | None
+    kind: str
+    strict: bool
+    validator: object = None
+
+    def validate(self, raw):
+        if self.validator is not None:
+            return self.validator(raw)
+        status = decode_operation_status(raw, self.method, expected_receiver=self.receiver)
+        if status is not None and result_end(raw) >= 0:
+            return {'ok': status == 0, 'status_code': status}
+        if self.kind == 'commit' and _strict_commit_ack(raw):
+            return {'ok': True}
+        if not self.strict and decode_exception_message(raw) is not None:
+            return {'ok': False}
+        return None
+
+
 class OperationError(RuntimeError):
     """A complete RPC reply rejected the requested operation."""
-    def __init__(self, status, key):
+    def __init__(self, status, key, *, correlated=False):
         self.status, self.key = status, key
+        self.correlated = correlated
         known = {
             7: ('target_unavailable', 'The target element is unavailable. Find it again.'),
             8: ('target_hidden', 'The target element is not visible.'),
@@ -549,7 +708,8 @@ class OperationError(RuntimeError):
         result = {'ok': False, 'target': self.key, 'code': self.code,
                   'error': str(self), 'status_code': self.status}
         if self.status == 15:
-            result['recovery'] = 'Complete or cancel any open dialog on the client computer, then retry. For a file dialog, prepare set_file_dialog_result before opening it.'
+            result['recovery'] = ('Use get_active_window to inspect an open system file dialog. '
+                                  'If it cannot be addressed, complete or cancel it on the client computer, then retry.')
         return result
 
 # Признак существования объекта-получателя в ответе на кадр ЧТЕНИЯ: байт за 4 позиции до эпилога.
@@ -745,6 +905,16 @@ def build_scom(conn_guid, num, sub_guid, pc, token_b64, version):
            ) % (conn_guid, num, sub_guid, _SCOM_A, _SCOM_B, pc, TOK_GUID.decode(), token_b64, version, _SCOM_A)
     return b'\xef\xbb\xbf' + txt.encode('utf-8') + TR
 
+def _handshake_username():
+    try:
+        return getpass.getuser()
+    except (ImportError, OSError):
+        if os.name != 'nt':
+            raise
+        import win32api
+        return win32api.GetUserName()
+
+
 def intro_ticket(user, pc):
     """Тикет V8IntroTicketReq: 'V8IntroTicketReq' + len16LE + '<user>@<pc>' + 0x00."""
     s = ('%s@%s' % (user, pc)).encode('utf-8')
@@ -839,6 +1009,22 @@ def _intro_attach_frames(session, counter):
     ]
     return [b'\xef\xbb\xbf' + ((head % (session, counter+i, OPCODE_GUID)) + body).encode('utf8') + TR
             for i, body in enumerate(bodies)]
+
+def _valid_direct_attach_reply(reply):
+    """The extended acknowledgement carries one extra eight-byte Base64 field."""
+    if not reply.startswith(b'\xef\xbb\xbf{1,') or not reply.endswith(TR):
+        return False
+    body = reply[:-len(TR)]
+    if body.endswith(b'},0},2'):
+        return True
+    head, _, encoded = body.rpartition(b',')
+    if not head.endswith(b'},0},3') or len(encoded) != 12:
+        return False
+    try:
+        value = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        return False
+    return len(value) == 8 and base64.b64encode(value) == encoded
 
 def build_session_frame(sess, num):
     """Кадр установки сессии: {0,<sess>,<num>,1,<opcode-GUID>}."""
@@ -1072,6 +1258,52 @@ def decode_field_text(raw, *, property_value=False):
     return text if size and p + size == end else None
 
 
+def decode_state_presentation(raw, *, expected_receiver=_ANY_RECEIVER):
+    """Decode the observed StatePresentation object, or explicit Undefined.
+
+    Unknown layouts are different from Undefined. The trailing flags in the
+    Taxi-interface reply are not a proven encoding of the 8.5 UI properties.
+    """
+    from guids import GET_STATE_PRESENTATION
+    p = _reply_status_offset(raw, GET_STATE_PRESENTATION, expected_receiver=expected_receiver)
+    end = result_end(raw)
+    if p is None or end < p or decode_operation_status(
+            raw, GET_STATE_PRESENTATION, expected_receiver=expected_receiver) != 0:
+        raise ValueError('Unrecognized state-presentation reply.')
+    body = raw[p:end]
+    if body == b'\x81\x81\x81\xe1':
+        return None
+    if len(body) < 19 or not body.startswith(b'\x81\x81\x81\xe2') or body[4] not in (0x81, 0x82):
+        raise ValueError('Unrecognized StatePresentation object.')
+    visible = body[4] == 0x82
+    i = 5
+    if body[i] == 0x81:
+        i += 1
+        value = ''
+    else:
+        n, value = _text_at(body, i)
+        if not n:
+            raise ValueError('Unrecognized StatePresentation text.')
+        i += n
+    if i >= len(body) or body[i] not in (0x81, 0x82):
+        raise ValueError('Unrecognized StatePresentation display mode.')
+    mode = 'obsolete' if body[i] == 0x82 else 'none'
+    i += 1
+    if body[i:i+3] == b'\xc5\x81\xc1':
+        picture = None
+        i += 3
+    elif body[i:i+4] == b'\xc5\x82\xc1\x95' and i + 20 <= len(body):
+        picture = str(uuid.UUID(bytes_le=body[i+4:i+20]))
+        i += 20
+    else:
+        raise ValueError('Unrecognized StatePresentation picture.')
+    tail = body[i:]
+    if (len(tail) != 9 or tail[:5] != b'\xa1\x8c\x01\x8c\x01' or tail[-1] != 0x20
+            or any(b not in (0x81, 0x82) for b in tail[5:8])):
+        raise ValueError('Unrecognized StatePresentation suffix.')
+    return dict(visible=visible, text=value, additional_show_mode=mode, picture_ref=picture)
+
+
 def decode_html(raw):
     """The HTML value follows the reply status; the attachment map follows the text."""
     p = _reply_status_offset(raw)
@@ -1093,22 +1325,13 @@ def decode_html_attachments(raw):
     if data.rstrip(b' ') == b'\xcb\x55': return {}
     prefix = b'\xcb\x23\x95' + _STRUCT_TYPE
     if not data.startswith(prefix) or len(data) <= len(prefix): return None
-    pos = len(prefix)
-    tag = data[pos]
-    if 0xc1 <= tag <= 0xca: count = tag - 0xc1
-    elif tag in (0xcb, 0xcd, 0xcf):
-        width = {0xcb: 1, 0xcd: 2, 0xcf: 4}[tag]
-        if pos + 1 + width > len(data): return None
-        count = int.from_bytes(data[pos + 1:pos + 1 + width], 'little')
-    else: return None
-    attachments = dec_attachments(data)
-    return attachments if len(attachments) == count else None
+    return _attachment_map(data, len(prefix), strict=True)
 
 
-def decode_user_messages(raw):
+def decode_user_messages(raw, *, expected_receiver=_ANY_RECEIVER):
     """Read the fixed array returned by GetUserMessageTexts, preserving every string."""
     from guids import GET_USER_MESSAGE_TEXTS
-    p = _reply_status_offset(raw, GET_USER_MESSAGE_TEXTS)
+    p = _reply_status_offset(raw, GET_USER_MESSAGE_TEXTS, expected_receiver=expected_receiver)
     prefix = b'\x81\x81\x81\xe0\x4b\x23\x95' + uuid.UUID('4500381b-db30-4a10-9db4-990038032acf').bytes_le
     if p is None or not raw.startswith(prefix, p):
         return None
@@ -1182,30 +1405,38 @@ def decode_cell_text(raw):
             continue
 
 
-def decode_area_text(raw, area):
+def decode_area_text_result(raw, area):
     """Read area text after its echoed address or current-area marker, up to the frame end.
     This position contains data, so Unicode and key-like text must not be filtered.
-    Unknown layouts return None for the caller's compatibility decoder.
+    Return (recognized, text); an explicit empty value differs from an unknown layout.
     """
     end = result_end(raw)
     if not raw.startswith(b'\x42') or end < 0:
-        return None
+        return False, None
     marker = b'\x81\x81\x81' + (_enc_like(0xf0, area) if area else b'\xe1')
     start = 0
     while True:
         p = raw.find(marker, start)
         if p < 0:
-            return None
+            return False, None
         start = p + 1
         p += len(marker)
         if p >= end:
             continue
         tag = raw[p]
+        if tag == 0x81 and p + 1 == end:
+            # An ordinary empty area reply contains the address and the null
+            # value marker. Do not let a heuristic scan of GUID bytes invent text.
+            return True, None
         if tag == 0x8b and p + 2 == end:
-            return chr(raw[p + 1])
+            return True, chr(raw[p + 1])
         size, value = _text_at(raw, p)
         if size and p + size == end:
-            return value
+            return True, value
+
+
+def decode_area_text(raw, area):
+    return decode_area_text_result(raw, area)[1]
 
 
 
@@ -1214,6 +1445,36 @@ def decode_rows(raw):
     Разбор ПО СТРУКТУРЕ: строку открывает c0 4b, внутри пары <колонка> eb 53 <значение>.
     Так пустые и нестроковые значения сохраняют своё место (попарное «склеивание» подряд
     идущих строк давало заголовок соседней колонки вместо пустого значения)."""
+    # A complete native collection may contain physical rows with zero text
+    # pairs (for example a table consisting entirely of pictures). Preserve
+    # those maps only when the actual collection structure confirms them.
+    cardinality = None
+    if raw.startswith(b'\x42'):
+        for current in (False, True):
+            try:
+                return decode_complete_rows(raw, current=current)
+            except ValueError:
+                pass
+        from guids import GET_SELECTED_ROWS, GET_CURRENT_ROW
+        start = _reply_status_offset(raw,GET_SELECTED_ROWS)
+        array = b'\x81\x81\x81\xe0\x4b\x23\x95' + uuid.UUID('4500381b-db30-4a10-9db4-990038032acf').bytes_le
+        if start is not None and raw.startswith(array,start):
+            p=start+len(array)
+            end=result_end(raw)
+            if p>=end:
+                raise ValueError('Cannot read table rows: missing collection count')
+            tag=raw[p]
+            if 0xc1<=tag<=0xca:
+                cardinality=tag-0xc1
+            else:
+                width={0xcb:1,0xcd:2,0xcf:4}.get(tag)
+                if not width or p+1+width>end:
+                    raise ValueError('Cannot read table rows: invalid collection count')
+                cardinality=int.from_bytes(raw[p+1:p+1+width],'little')
+        current_start=_reply_status_offset(raw,GET_CURRENT_ROW)
+        map_prefix=b'\x81\x81\x81\xe0\x4b\x23\x95'+uuid.UUID('3d48feae-a9c6-4c5a-a099-9eb6477630c6').bytes_le
+        if current_start is not None and raw.startswith(map_prefix,current_start):
+            cardinality=1
     # A receiver UUID can contain row markers and apparently valid text lengths.
     # Consume the envelope first; never scan its GUIDs or echoed object address.
     i = _reply_status_offset(raw) if raw.startswith(b'\x42') else 0
@@ -1254,7 +1515,108 @@ def decode_rows(raw):
             i += 1
     if row:
         rows.append(row)
+    # The older value-encoding fallback cannot turn a declared collection
+    # with missing or undecodable maps into a shorter one.
+    if cardinality is not None and len(rows)!=cardinality:
+        raise ValueError('Cannot read table rows: the decoded count disagrees with the collection')
     return rows
+
+
+def decode_complete_rows(raw, *, choices=False, current=False, expected_receiver=_ANY_RECEIVER,
+                         value_markers=None):
+    """Strict array-of-maps reader for decisions requiring complete coverage.
+
+    Consume the declared array and map counts, all value boundaries and closing
+    markers. Unknown layouts, duplicate keys and incomplete values are not empty
+    collections. The ordinary display readers deliberately retain their lenient
+    contract.
+    """
+    from guids import GET_CHOICE_LIST, GET_SELECTED_ROWS, GET_CURRENT_ROW
+    guid = GET_CURRENT_ROW if current else GET_CHOICE_LIST if choices else GET_SELECTED_ROWS
+    start, end = _reply_status_offset(raw, guid, expected_receiver=expected_receiver), result_end(raw)
+    if start is None or end <= start:
+        raise ValueError('Unrecognized collection reply')
+    body = raw[start:end]
+    p = 0
+
+    def take(value):
+        nonlocal p
+        if not body.startswith(value, p):
+            raise ValueError('Unexpected collection layout')
+        p += len(value)
+
+    def count():
+        nonlocal p
+        if p >= len(body):
+            raise ValueError('Missing collection count')
+        tag = body[p]
+        p += 1
+        if 0xc1 <= tag <= 0xca:
+            return tag - 0xc1
+        width = {0xcb: 1, 0xcd: 2, 0xcf: 4}.get(tag)
+        if width is None or p + width > len(body):
+            raise ValueError('Invalid collection count')
+        result = int.from_bytes(body[p:p + width], 'little')
+        p += width
+        return result
+
+    def string():
+        nonlocal p
+        if body[p:p+1] == b'\x81':
+            p += 1
+            return ''
+        size, value = _text_at(body, p)
+        if not size:
+            raise ValueError('Collection value is not displayed text')
+        p += size
+        return value
+
+    if current and body == b'\x81\x81\x81\xe0\x4b\x55\x20':
+        return []
+    take(b'\x81\x81\x81' + (b'\xe2\xcb' if choices else b'\xe0\x4b'))
+    if current:
+        n=1
+    else:
+        take(b'\x23\x95' + uuid.UUID('4500381b-db30-4a10-9db4-990038032acf').bytes_le)
+        n = count()
+    if n > len(body):
+        raise ValueError('Impossible collection size')
+    rows = []
+    map_type = uuid.UUID('4238019d-7e49-4fc9-91db-b6b951d5cf8e' if choices else
+                         '3d48feae-a9c6-4c5a-a099-9eb6477630c6').bytes_le
+    for i in range(n):
+        take((b'' if current else b'\xcb' if not i else b'\xeb') + b'\x23\x95' + map_type)
+        m = count()
+        if (choices and not m) or m > len(body):
+            raise ValueError('Invalid row size')
+        row = {}
+        for j in range(m):
+            take((b'\xc0' if not j else b'\x20\xe0') + b'\x4b\x53')
+            name = string()
+            take(b'\xeb\x53')
+            if name in row:
+                raise ValueError('Duplicate column in row')
+            if value_markers is not None and body[p:p+1] == b'\x81':
+                value_markers.add((i, name))
+            row[name] = string()
+        take(b'\x20\x20\x20' if m else b'\x20')
+        if choices and set(row) != set(CHOICE_FIELDS):
+            raise ValueError('Unknown choice-list item')
+        rows.append(row)
+    take(b'\x20' if current else b'\x20\x20' if not n else b'\x20\x20\x20')
+    if p != len(body):
+        raise ValueError('Unconsumed collection data')
+    if choices:
+        return [dict(zip(('presentation', 'text'), (r[k] for k in CHOICE_FIELDS))) for r in rows]
+    return rows
+
+
+def empty_current_row(raw, receiver):
+    """Positive evidence of no current row (native 8.5 GetCurrentRow)."""
+    from guids import GET_CURRENT_ROW
+    start = _reply_status_offset(raw, GET_CURRENT_ROW, expected_receiver=receiver)
+    end = result_end(raw)
+    return start is not None and end > start and raw[start:end] == b'\x81\x81\x81\xe0\x4b\x55\x20'
 
 def is_byteswapped_ascii(s):
     """True, если строка — это ASCII/латиница, декодированная со СДВИГОМ на 1 байт
@@ -1439,22 +1801,6 @@ def _set_percall(frame, guid_le):
     pos = _percall_pos(frame)
     return frame if pos is None else frame[:pos] + guid_le + frame[pos+16:]
 
-def _current_user_name():
-    """Resolve the handshake identity when Windows environment names are absent."""
-    import getpass
-    try:
-        return getpass.getuser()
-    except (OSError, ImportError):
-        if os.name != 'nt':
-            raise
-        import ctypes
-        value = ctypes.create_unicode_buffer(257)
-        size = ctypes.c_ulong(len(value))
-        if not ctypes.windll.advapi32.GetUserNameW(value, ctypes.byref(size)):
-            raise ctypes.WinError()
-        return value.value
-
-
 # ---------- клиент ----------
 class TestClient:
     def __init__(self, host='127.0.0.1', port=1538):
@@ -1463,22 +1809,32 @@ class TestClient:
         self.platform_version=None   # версия платформы для intro (по умолч. CAP_VER)
         self._max_action_time=None   # локальная настройка Set/GetMaxActionExecutionTime (без кадра)
         self._pending=0              # сколько ответов не дождались (таймаут): поток кадров сдвинут
+        self._pending_replies = []
+        self._pending_uncertain = False
+        self._transport_epoch = 0
+        self._performance_reset_generation = 0
         self._track=None             # если список — сюда пишутся GUIDʼы отправленных команд (для контроля записи сценария)
         self._direct_session = False
         self._first_binary = False
         self._io_deadline = None
+        self._window_retry_until = None
         self._interrupted = False
         self._send_lock = threading.Lock()
+        self._close_lock = threading.RLock()
         self._keepalive_stop = None
         self._keepalive_thread = None
+        self._on_transport_lost = None
+        self._html_response_lock = threading.Lock()
+        self._html_response_request_lock = threading.RLock()
+        self._html_response_epoch = 0
+        self._html_response_closing = False
 
     RECV_TIMEOUT = 30            # базовый таймаут ожидания ответа на команду, с
     CONNECT_TIMEOUT = 10         # ожидание кадров рукопожатия (retries × это время до отказа)
     RESYNC_TIMEOUT = 3           # ожидание запоздавших ответов после таймаута, с
     KEEPALIVE_INTERVAL = 5       # интервал поддержания соединения, с
 
-    @staticmethod
-    def _keepalive_loop(sock, stop, send_lock, interval):
+    def _keepalive_loop(self, sock, stop, send_lock, interval):
         # This is a transport marker, without TR, a counter or a reply. In
         # particular, never read here: replies belong to the command reader.
         while not stop.wait(interval):
@@ -1498,6 +1854,13 @@ class TestClient:
                 try: sock.shutdown(socket.SHUT_RDWR)
                 except OSError: pass
                 sock.close()
+                if self.s is sock:
+                    self._invalidate_html_response(sock)
+                    self._revoke_html_desktop()
+                    self._clear_html_static_pages()
+                    self._clear_html_points()
+                if self._on_transport_lost is not None:
+                    self._on_transport_lost()
                 return
             finally:
                 send_lock.release()
@@ -1514,6 +1877,9 @@ class TestClient:
 
     def _io_timeout(self, timeout):
         deadline = self._io_deadline
+        scope = UI_COMPOSITION.get()
+        if scope is not None:
+            deadline = scope.deadline if deadline is None else min(deadline, scope.deadline)
         if deadline is None:
             return timeout
         remaining = deadline - time.monotonic()
@@ -1559,18 +1925,22 @@ class TestClient:
                 remaining = None if deadline is None else deadline - time.monotonic()
                 if remaining is not None and remaining <= 0:
                     raise socket.timeout('Timed out waiting for a complete test-client response.')
-                self.s.settimeout(self._io_timeout(remaining))
-                d=self.s.recv(65536)
+                sock = self.s
+                sock.settimeout(self._io_timeout(remaining))
+                meter = _protocol_stats.active(self, sock)
+                d = sock.recv(65536)
                 if not d:
                     size = len(self._buf)
                     raise ConnectionError('The test client closed the connection before a complete response '
                                           'was received (%d bytes received). Reconnect with '
                                           'tc_session(action="connect").' % size)
+                if meter is not None:
+                    meter.bytes_received += len(d)
                 self._buf+=d
         except socket.timeout:
             raise                   # the remaining bytes may still arrive; preserve the buffer
         except OSError:
-            self.close()            # EOF/reset is final; never send another request on this socket
+            self._transport_failed()  # EOF/reset is final for this socket.
             raise
 
     def _require_socket(self):
@@ -1578,6 +1948,8 @@ class TestClient:
             raise ConnectionError('The connection was forcibly disconnected. The outcome of the interrupted action may be unknown.')
         if self.s is None:
             raise ConnectionError('The test-client connection is closed. Reconnect with tc_session(action="connect").')
+        if self._pending_uncertain:
+            raise UncertainReply('The native reply cannot be associated with its request. Reconnect before continuing.')
 
     def _recv(self, timeout=0, *, binary=None):
         """timeout: 0 — политика по умолчанию (_recv_timeout), None — без ограничения,
@@ -1591,21 +1963,67 @@ class TestClient:
             self._pending += 1
             raise
 
-    def _resync(self):
-        """Прочитать запоздавшие ответы после таймаута. Если они ещё не пришли — отказ:
-        слать новую команду в сдвинутый поток нельзя, ответы поедут на одну команду назад."""
+    def known_pending(self):
+        return (not self._pending_uncertain and len(self._pending_replies) == self._pending
+                and all(w.socket is self.s for w in self._pending_replies))
+
+    def _uncertain_reply(self):
+        self._pending_uncertain = True
+        self._pending = 0
+        self._pending_replies.clear()
+        return UncertainReply('The native reply does not confirm the addressed command. Reconnect before continuing.')
+
+    def drain_pending(self, deadline=None, *, require_known=False):
+        """Read only already-sent replies, retaining partial frames on timeout.
+
+        The caller owns the command reader. Low-level legacy _recv debts still
+        use the old automatic drain; explicit recovery requires witnesses.
+        """
+        self._require_socket()
+        if require_known and not self.known_pending():
+            raise UncertainReply('The outstanding native request cannot be identified. Reconnect before continuing.')
+        recovered = []
         while self._pending:
+            witness = self._pending_replies[0] if self.known_pending() else None
+            timeout = self.RESYNC_TIMEOUT if deadline is None else deadline - time.monotonic()
+            if timeout <= 0:
+                raise socket.timeout('Timed out waiting for a late test-client response.')
             try:
-                reply = self._read_frame(self.RESYNC_TIMEOUT)
-            except socket.timeout:
-                raise RuntimeError('the connection desynchronised after a timeout: %d answer(s) to '
-                                   'earlier commands were never received — call tc_disconnect '
-                                   'and tc_connect' % self._pending)
+                reply = self._read_frame(timeout)
+                try:
+                    verdict = witness.validate(reply) if witness is not None else None
+                except Exception as exc:
+                    raise self._uncertain_reply() from exc
+                if witness is not None and verdict is None:
+                    raise self._uncertain_reply()
+            except (OSError, ValueError) as exc:
+                exc.recovered_replies = len(recovered)
+                raise
             self._pending -= 1
+            if witness is not None:
+                self._pending_replies.pop(0)
+            recovered.append((witness, verdict))
             # A composite operation may need the late status before sending its next frame.
             callback = vars(self).pop('_pending_reply_callback', None)
+            vars(self).pop('_pending_reply_owner', None)
             if callback is not None:
-                callback(reply)
+                try:
+                    callback(reply)
+                except Exception as exc:
+                    failure = self._uncertain_reply()
+                    failure.recovered_replies = len(recovered)
+                    raise failure from exc
+        return recovered
+
+    def _resync(self):
+        """Preserve the short automatic resync policy for ordinary actions."""
+        try:
+            self.drain_pending()
+        except socket.timeout:
+            recovery = ('call wait_client_ready to wait for the reply, or tc_disconnect and tc_connect if recovery fails'
+                        if self.known_pending() else 'call tc_disconnect and tc_connect')
+            raise ResyncError('the connection desynchronised after a timeout: %d answer(s) to '
+                              'earlier commands were never received — %s' % (self._pending, recovery)) from None
 
     def _set_tok(self, tpl, tok):
         return re.subn(TOK_GUID+rb',\s*\{[^}]*\}', TOK_GUID+b',\r\n{'+base64.b64encode(tok)+b'}\r\n', tpl)[0]
@@ -1652,7 +2070,7 @@ class TestClient:
         the response avoids guessing from host names, IP addresses or short waits.
         """
         self.close()
-        self.s = socket.create_connection((self.host, self.port), timeout=self._io_timeout(5))
+        self._install_socket(socket.create_connection((self.host, self.port), timeout=self._io_timeout(5)))
         self.s.settimeout(self._io_timeout(self.CONNECT_TIMEOUT))
         try:
             if self._read_exact(len(NETWORK_GREETING)) != NETWORK_GREETING:
@@ -1674,9 +2092,25 @@ class TestClient:
         """Рукопожатие строится программно (build_scom/intro_ticket/build_session_frame):
         intro -> при необходимости NTLM -> установка сессии."""
         self.close()
+        # Closing can interrupt a bound HTML request without waiting for it.
+        # Establish a replacement transport only after that request exits.
+        with self._html_response_request_lock:
+            if ((vars(self).get('_service_pending') or {}).get('mode') == 'html_dom'
+                    or (vars(self).get('_service_pending') or {}).get('purpose') == 'diagnostic_read'):
+                self._service_pending = None
+            vars(self).pop('_html_pending_stamp', None)
+            return self._connect_session(retries)
+
+    def _install_socket(self, sock):
+        with self._html_response_lock:
+            self.s = sock
+            self._transport_epoch += 1
+            self._html_response_closing = False
+
+    def _connect_session(self, retries):
         self._interrupted = False
         pc = (os.environ.get('COMPUTERNAME') or socket.gethostname()).strip()
-        user = _current_user_name()
+        user = _handshake_username()
         ver = self.platform_version or self.DEFAULT_VER
         conn_guid = _SCOM_CONN; sub_guid = _SCOM_SUB   # ФИКСИРОВАННЫЕ (не случайные!)
         num = [22548]
@@ -1688,7 +2122,7 @@ class TestClient:
         for attempt in range(retries):
             try:
                 stage = 'connect'
-                self.s=socket.create_connection((self.host,self.port),timeout=self._io_timeout(5))
+                self._install_socket(socket.create_connection((self.host,self.port),timeout=self._io_timeout(5)))
                 stage = 'intro'
                 self._buf=b''; self._pending=0      # новый сокет — прошлый поток кадров не в счёт
                 self._direct_session=False; self._first_binary=False
@@ -1751,7 +2185,7 @@ class TestClient:
                 for frame in _intro_attach_frames(self.sess, self._counter + 1):
                     self._handshake_send(frame)
                     reply = self._check_handshake_reply(self._recv(), 'attach')
-                    if not reply.startswith(b'\xef\xbb\xbf{1,') or not reply.endswith(b'},0},2' + TR):
+                    if not _valid_direct_attach_reply(reply):
                         raise ConnectionError('The test client rejected session initialization.')
                     self._counter += 1
                 self._first_binary = True
@@ -1766,63 +2200,215 @@ class TestClient:
         return reply
 
     def send_cmd(self, method_guid, key, kind='read', middle=b'', handle=None, per_call=None, pad=None,
-                 timeout=0):
+                 timeout=0, *, decode_values=True, send_before=None, reply_validator=None):
+        preflight = ACTION_PREFLIGHT.get()
+        if preflight is not None:
+            preflight(self, kind)
+        for check in READ_BUDGETS.get():
+            check(self)
+        scope = UI_COMPOSITION.get()
+        call = scope.command(self, method_guid, key, kind, middle, handle) if scope is not None else None
+        try:
+            result = self._send_cmd(method_guid, key, kind, middle, handle, per_call, pad,
+                timeout, decode_values=decode_values, send_before=send_before, reply_validator=reply_validator)
+        except BaseException as exc:
+            for witness in SCENARIO_WITNESSES.get():
+                witness.finished(self, method_guid, key, kind, error=exc)
+            if call is not None:
+                scope.command_finished(call, error=exc)
+            raise
+        for witness in SCENARIO_WITNESSES.get():
+            witness.finished(self, method_guid, key, kind, result=result)
+        if call is not None:
+            scope.command_finished(call, result=result)
+            if hasattr(scope, 'observe_native'):
+                scope.observe_native(method_guid, key, kind, middle, result)
+        pages = vars(self).get('_find_pages')
+        if pages is not None:
+            pages.observe_native(method_guid, key, kind, middle, result)
+        registry = vars(self).get('_object_handles')
+        if hasattr(registry, 'observe_native'):
+            registry.observe_native(method_guid, key, kind, middle, result)
+        for observe in REPLY_OBSERVERS.get():
+            observe(self, method_guid, key, kind, middle, result)
+        return result
+
+    def _send_cmd(self, method_guid, key, kind='read', middle=b'', handle=None, per_call=None, pad=None,
+                  timeout=0, *, decode_values=True, send_before=None, reply_validator=None):
         """Построить командный кадр программно (build_frame) и отправить.
         Сессия и счётчик подставляются автоматически; handle — дескриптор объекта-получателя
         (ставится в позицию per-call); pad — переопределение хвостовых 0x20 (GotoRow=7, SFDR=4);
         timeout — ожидание ответа (0 = по умолчанию/max_action_time, см. _recv).
         Возвращает разобранный ответ."""
+        file_command = method_guid in (SET_FILE_DIALOG_RESULT, CLEAR_FILE_DIALOG_RESULT)
+        protected_queue = vars(self).get('_explicit_file_queue_reserved') is True
+        if vars(self).get('_temporary_open_file_answer'):
+            observes = kind in ('read', 'read818', 'wait') and method_guid not in _FILE_QUEUE_READ_MOVES
+            clears = method_guid == CLEAR_FILE_DIALOG_RESULT and FILE_QUEUE_EXPLICIT.get()
+            if not (observes or clears):
+                raise TemporaryFileAnswerPending()
+        if file_command and protected_queue and not FILE_QUEUE_EXPLICIT.get():
+            raise RuntimeError('An explicit file-dialog queue may still contain answers. Clear it explicitly before a separate file workflow.')
+        strict_file_command = file_command and (protected_queue or FILE_QUEUE_RESERVE.get())
+        if getattr(self, '_pending_uncertain', False):
+            self._require_socket()
+        check_composition(self)
         guard = getattr(self, '_command_guard', None)
         if guard is not None:
             guard(method_guid, key)
+        check_composition(self)
         validate_address(key, handle)
         self._require_socket()
         if self._pending:
             self._resync()          # выбросить запоздавшие ответы, иначе прочитаем чужой кадр
+        def send_budget(value):
+            value = self._io_timeout(value)
+            if send_before is not None:
+                left = send_before - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError('The command admission deadline expired.')
+                value = left if value is None else min(value, left)
+            return value
         # A local deadline before sending is not a broken socket or a partial request.
         # Check it before consuming the counter and first-frame marker too.
         try:
-            send_timeout = self._io_timeout(self._recv_timeout() if timeout == 0 else timeout)
+            send_timeout = send_budget(self._recv_timeout() if timeout == 0 else timeout)
         except TimeoutError as exc:
             raise CommandNotSentTimeout(str(exc)) from exc
         if not self._send_lock.acquire(timeout=-1 if send_timeout is None else send_timeout):
             raise CommandNotSentTimeout('Timed out waiting to send a test-client command.')
         try:
             self._require_socket()
+            check_composition(self)
             try:
-                send_timeout = self._io_timeout(send_timeout)
+                send_timeout = send_budget(send_timeout)
             except TimeoutError as exc:
                 raise CommandNotSentTimeout(str(exc)) from exc
-            self._counter = (self._counter + 1) & 0xffff
-            fr = build_frame(self.sess, self._counter, method_guid, key,
+            counter = (self._counter + 1) & 0xffff
+            fr = build_frame(self.sess, counter, method_guid, key,
                              kind=kind, middle=middle, per_call=per_call or handle, pad=pad)
             if self._first_binary:
                 # The first binary request declares the opcode; later requests reuse it.
-                pos = 20 if self._counter < 256 else 21
+                pos = 20 if counter < 256 else 21
                 fr = fr[:pos] + fr[pos+1:]
-                self._first_binary = False
+            try:
+                send_timeout = send_budget(send_timeout)
+            except TimeoutError as exc:
+                raise CommandNotSentTimeout(str(exc)) from exc
+            # A scope or observer may reject this frame locally. Such a
+            # refusal is not a socket error and must not consume the next
+            # counter/first-frame marker or tear down the connection.
+            for observer in COMMAND_OBSERVERS.get():
+                observer(self, method_guid, key, kind)
+            for witness in SCENARIO_WITNESSES.get():
+                witness.prepare(self, method_guid, key, kind)
+            try:
+                send_timeout = send_budget(send_timeout)
+            except TimeoutError as exc:
+                raise CommandNotSentTimeout(str(exc)) from exc
             try:
                 # The previous receive may have left a short deadline on the socket.
                 self.s.settimeout(send_timeout)
-                self.s.sendall(_escape_frame(fr))
             except OSError:
-                self.close()
+                self._transport_failed()
+                raise
+            scope = UI_COMPOSITION.get()
+            if scope is not None:
+                scope.command_sending(self)
+            self._counter = counter
+            self._first_binary = False
+            if file_command and FILE_QUEUE_RESERVE.get():
+                self._explicit_file_queue_reserved = True
+                self._file_dialog_queue = 'pending'
+            if method_guid == SET_FILE_DIALOG_RESULT:
+                self._file_dialog_queue = 'pending'
+            if method_guid == GET_PERFORMANCE and middle == PERF_CLEAR:
+                # The platform may reset counters even if its answer is lost.
+                self._performance_reset_generation += 1
+            try:
+                sock = self.s
+                meter = _protocol_stats.active(self, sock)
+                for witness in SCENARIO_WITNESSES.get():
+                    witness.sending(self, method_guid, key, kind)
+                sock.sendall(_escape_frame(fr))
+                if meter is not None:
+                    meter.requests += 1
+            except OSError:
+                if hasattr(self._track,'uncertain'):self._track.uncertain(method_guid)
+                self._transport_failed()
                 raise
         finally:
             self._send_lock.release()
-        r=self._recv(timeout)
-        status = decode_operation_status(r, method_guid)
+        witness = ReplyWitness(self.s, method_guid, key, kind, STRICT_COMPOSITION.get() or strict_file_command, reply_validator)
+        try:
+            r=self._recv(timeout)
+        except socket.timeout:
+            if self.s is witness.socket and self._pending == 1:
+                self._pending_replies = [witness]
+            if hasattr(self._track,'uncertain'):self._track.uncertain(method_guid)
+            raise
+        except Exception:
+            if hasattr(self._track,'uncertain'):self._track.uncertain(method_guid)
+            raise
+        if reply_validator is not None:
+            try:
+                verdict = reply_validator(r)
+            except Exception as exc:
+                raise self._uncertain_reply() from exc
+            if verdict is None:
+                raise self._uncertain_reply()
+            if self._track is not None and verdict['ok']:
+                self._track.append((method_guid, key, middle, kind))
+            return {'opcode': r[0], 'ok': verdict['ok'], 'raw': r, 'verdict': verdict}
+        if witness.strict:
+            status = decode_operation_status(r, method_guid, expected_receiver=key)
+            if not (status is not None and result_end(r) >= 0 or
+                    kind == 'commit' and _strict_commit_ack(r)):
+                startup = WINDOW_STARTUP_READ.get()
+                if (method_guid == GET_ACTIVE_WINDOW and kind == 'read' and key is None and startup
+                        and startup[0] is self and time.monotonic() < startup[1]
+                        and decode_exception_message(r) in WINDOW_STARTUP_ERRORS):
+                    return {'opcode': r[0], 'ok': False, 'raw': r}
+                # A complete frame is not necessarily the reply to the
+                # requested method. Do not let a diagnostic fallback continue
+                # editing or issue the paired commit after an unknown reply.
+                if hasattr(self._track,'uncertain'):self._track.uncertain(method_guid)
+                raise self._uncertain_reply()
+        else:
+            status = decode_operation_status(r, method_guid)
         if status not in (None, 0):
-            raise OperationError(status, key)
-        if self._track is not None:
+            # Standalone file-answer commits have no preceding action phase.
+            # Their correlated negative status is a known refusal, not a lost effect.
+            if kind=='commit' and not file_command and hasattr(self._track,'uncertain'):self._track.uncertain(method_guid)
+            correlated = (result_end(r) >= 0 and
+                          (witness.strict or decode_operation_status(r, method_guid, expected_receiver=key) == status))
+            if status == 7 and correlated and key:
+                history = getattr(vars(self).get('_object_handles'), '_action_history', None)
+                if history is not None:
+                    history.drop_address(key)
+            raise OperationError(status, key, correlated=correlated)
+        if method_guid == CLEAR_FILE_DIALOG_RESULT and r[0] == 0x42:
+            self._file_dialog_queue = 'clean'
+            self._explicit_file_queue_reserved = False
+            self._temporary_open_file_answer = None
+        if method_guid == GET_ACTIVE_WINDOW and r[0] == 0x42:
+            self._window_retry_until = None
+        if self._track is not None and r[0]==0x42:
             self._track.append((method_guid, key, middle, kind))
-        end = result_end(r)
-        return {'opcode': r[0], 'ok': r[0]==0x42, 'raw': r,
-                'values': decode_stream(r[:end if end >= 0 else -4], 21)}
+        reply = {'opcode': r[0], 'ok': r[0]==0x42, 'raw': r}
+        if decode_values:
+            end = result_end(r)
+            reply['values'] = decode_stream(r[:end if end >= 0 else -4], 21)
+        return reply
 
     def interrupt(self):
         """Wake a blocked socket operation without changing worker-owned protocol state."""
         self._interrupted = True
+        self._invalidate_html_response()
+        self._clear_html_static_pages()
+        self._clear_html_points()
+        self._revoke_html_desktop()
+        self._close_html_inspector()
         if self._keepalive_stop is not None:
             self._keepalive_stop.set()
         sock = self.s
@@ -1833,7 +2419,99 @@ class TestClient:
             # pointing at this (now closed) object until the owning worker unwinds.
             sock.close()
 
+    def _close_html_inspector(self):
+        sock = getattr(self, '_html_inspector_socket', None)
+        if sock is not None:
+            try: sock.shutdown(socket.SHUT_RDWR)
+            except OSError: pass
+            sock.close()
+
+    def _clear_html_static_pages(self):
+        pages = vars(self).pop('_html_static_pages', None)
+        if pages is not None:
+            pages.remove_client(self)
+
+    def _invalidate_html_response(self, sock=None):
+        # Independent of the pool/connection locks: forced disconnect may
+        # interrupt an active worker while holding the pool lock.
+        with self._html_response_lock:
+            if sock is None or self.s is sock:
+                self._html_response_closing = True
+                self._html_response_epoch += 1
+                vars(self).pop('_html_response_refs', None)
+                vars(self).pop('_html_context_store', None)
+                vars(self).pop('_html_snapshots', None)
+                diagnostics=sys.modules.get('_diagnostic_reads')
+                if diagnostics is not None:
+                    diagnostics.drop_transport(self)
+
+    def _clear_html_points(self):
+        frames = vars(self).pop('_html_point_frames', None)
+        if frames is not None:
+            frames.remove_client(self)
+        vars(self).pop('_html_point_receipts', None)
+
+    def _revoke_html_desktop(self):
+        lease = getattr(self, '_html_desktop_lease', None)
+        if lease is not None:
+            try:
+                lease.revoke()
+            except OSError:
+                pass  # The native worker also enforces its original deadline.
+
+    def _transport_failed(self):
+        if not DEFER_TRANSPORT_CLEANUP.get():
+            self.close()
+        else:
+            # An explicit readiness deadline bounds transport work, not an
+            # unrelated HTML/file lease lock. Invalidate the real socket now;
+            # ancillary cleanup of that retired generation can finish later.
+            sock = self.s
+            self.s = None
+            self.sess = None
+            self._transport_epoch += 1
+            epoch = self._transport_epoch
+            self._html_response_closing = True
+            self._buf = b''
+            self._pending = 0
+            self._pending_replies.clear()
+            self._pending_uncertain = False
+            if self._keepalive_stop is not None:
+                self._keepalive_stop.set()
+            if sock is not None:
+                try: sock.shutdown(socket.SHUT_RDWR)
+                except OSError: pass
+                try: sock.close()
+                except OSError: pass
+
+            def finish():
+                with self._close_lock:
+                    # A synchronous close/connect may have already retired
+                    # this generation. Never close a replacement transport.
+                    if self._transport_epoch == epoch and self.s is None:
+                        self._close_impl()
+            try:
+                threading.Thread(target=finish, daemon=True, name='tc1c-close-retired').start()
+            except RuntimeError:
+                # Still disconnected; the next explicit close/connect can
+                # finish ancillary cleanup if a new thread is unavailable.
+                pass
+        if self._on_transport_lost is not None:
+            self._on_transport_lost()
+
     def close(self):
+        with self._close_lock:
+            self._close_impl()
+
+    def _close_impl(self):
+        self._selection_type_session = None
+        self._list_settings_editor = None
+        vars(self).pop('_list_settings_generation', None)
+        for name in ('_pending_text_input', '_pending_text_value', '_pending_text_choice', '_pending_text_owner'):
+            vars(self).pop(name, None)
+        self._invalidate_html_response()
+        self._revoke_html_desktop()
+        self._close_html_inspector()
         if self._keepalive_stop is not None:
             self._keepalive_stop.set()
             if self.s is not None:
@@ -1847,14 +2525,31 @@ class TestClient:
         self._keepalive_thread = None
         self._keepalive_stop = None
         self.s = None
+        self._clear_html_static_pages()
+        self._clear_html_points()
         self.sess = None
         self._buf = b''
         self._pending = 0
+        self._pending_replies.clear()
+        self._pending_uncertain = False
+        self._transport_epoch += 1
         vars(self).pop('_pending_reply_callback', None)
+        vars(self).pop('_pending_reply_owner', None)
+        if vars(self).get('_html_downloads'):
+            from _html_documents import disconnect
+            disconnect(self)
+        vars(self).pop('_html_pages', None)
+        vars(self).pop('_html_file_receipts', None)
+        vars(self).pop('_html_file_picker_pending', None)
+        vars(self).pop('_html_desktop_socket', None)
         vars(self).pop('_command_catalogues', None)
         vars(self).pop('_command_main_window', None)
         self._direct_session = False
         self._first_binary = False
+        vars(self).pop('_html_namespace', None)
+        vars(self).pop('_html_retired_sessions', None)
+        vars(self).pop('_testpilot_service', None)
+        vars(self).pop('_html_service_seen', None)
 
 if __name__=='__main__':
     import sys, io
