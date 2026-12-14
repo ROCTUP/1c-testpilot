@@ -6,6 +6,7 @@ import re
 import sys
 import time
 
+from _client_process import is_client_process
 from _screenshots import CaptureError, validate_options
 from _screenshot_image import MAX_PIXELS, transform
 
@@ -257,7 +258,7 @@ def capture_linux(request):
     try:
         process = psutil.Process(request['pid'])
         current = (process.is_running() and process.create_time() == request['created']
-                   and process.name() in ('1cv8', '1cv8c'))
+                   and is_client_process(process))
     except psutil.Error as exc:
         raise CaptureError('screenshot_client_unavailable',
                            'The connected 1C process is no longer available or cannot be inspected.') from exc

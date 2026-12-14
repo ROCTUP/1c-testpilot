@@ -9,6 +9,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+from _client_process import is_client_name, is_client_process
+
 MAX_PNG_BYTES = 8 * 1024 * 1024
 CAPTURE_TIMEOUT = 10
 
@@ -63,8 +65,8 @@ def resolve_process(client):
             # can attribute that shared inode to a child instead of the 1C process.
             # macOS requires root for the system-wide connection list.
             matches = set()
-            for p in psutil.process_iter(['name']):
-                if p.info['name'] not in ('1cv8', '1cv8c') or not p.is_running():
+            for p in psutil.process_iter(['name', 'cmdline']):
+                if not is_client_name(p.info['name'], p.info['cmdline']) or not p.is_running():
                     continue
                 try:
                     connections = p.net_connections(kind='tcp')
@@ -76,8 +78,7 @@ def resolve_process(client):
         if len(matches) != 1:
             raise CaptureError('screenshot_process_unavailable', 'The local process for this connection could not be identified.')
         process = psutil.Process(matches.pop())
-        names = ('1cv8.exe', '1cv8c.exe') if sys.platform == 'win32' else ('1cv8', '1cv8c')
-        if process.name().lower() not in names:
+        if not is_client_process(process):
             raise CaptureError('screenshot_process_unavailable', 'This connection could not be matched to a 1C client process.')
         return process.pid, process.create_time()
     except psutil.Error as exc:

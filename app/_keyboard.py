@@ -5,6 +5,7 @@ import sys
 import time
 from pathlib import Path
 
+from _client_process import is_client_process
 from _screenshots import CaptureError, resolve_process
 
 NAMED_KEYS = (
@@ -157,8 +158,7 @@ def dispatch(request):
     try:
         request = dict(request, keys=combination(request['keys']))
         process = psutil.Process(request['pid'])
-        names = ('1cv8.exe', '1cv8c.exe') if sys.platform == 'win32' else ('1cv8', '1cv8c')
-        if process.create_time() != request['created'] or process.name().lower() not in names:
+        if process.create_time() != request['created'] or not is_client_process(process):
             raise KeyboardError('keyboard_client_changed', 'The connected client process changed.')
         if sys.platform == 'win32':
             from _keyboard_windows import send
