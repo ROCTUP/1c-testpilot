@@ -511,7 +511,7 @@ class Checkbox:
         self.obj = target.obj
         if self.obj.get('type') != 'CheckBoxField':
             fail('unsupported_element_type', 'checked requires a checkbox field.')
-        target.flags(writable=True)
+        target.flags(writable=True, group_readonly=False)
         table = self.S._table_owner(self.obj['key'])
         self.table = self.scope.lookup(table) if table else None
         self.columns = []
@@ -683,7 +683,7 @@ def set_check(S, c, key, handle, checked):
         before = None
 
         def verify_toggle():
-            target.flags(writable=True)
+            target.flags(writable=True, group_readonly=False)
             target.pending(own_column=target.obj if checkbox.table else None)
             if B.checkbox_state(checkbox.read()) != B.checkbox_state(before):
                 fail('checkbox_state_changed', 'The checkbox state changed before the requested toggle.')
