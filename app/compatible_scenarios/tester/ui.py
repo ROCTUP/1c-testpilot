@@ -162,7 +162,7 @@ class Adapter:
                         'action_failed', 'element_unavailable')):
                     raise
 
-    def field(self, name, source=None, kind=None, focus=False):
+    def field(self, name, source=None, kind=None, focus=False, *, allow_row_navigation=True):
         if isinstance(name, UIObject):
             if focus: self.focus(name)
             return name
@@ -193,6 +193,8 @@ class Adapter:
             if not found['objects']: raise Failure('element_unavailable', f'Field {part!r} was not found.')
             root = UIObject(found['objects'][0], root, area)
             if area is not None and root.data.get('type') not in ('SpreadsheetDocumentField', 'LabelField') and root.data.get('class') != 'Decoration':
+                if not allow_row_navigation:
+                    raise Failure('unsupported_element_type', 'The selector would navigate a regular form table.')
                 table = self.table(root)
                 if table is None: raise Failure('scenario_failed', 'A row selector requires a table column.')
                 self.locate_row(table, area)

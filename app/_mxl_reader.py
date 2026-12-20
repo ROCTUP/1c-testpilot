@@ -30,6 +30,10 @@ class PresentationUnavailable(Unsupported):
     """A valid value has no proven displayed text in the file."""
 
 
+class GeometryUnavailable(Unsupported):
+    """The container is framed but its effective merge geometry is ambiguous."""
+
+
 class Cancelled(RuntimeError):
     pass
 
@@ -51,6 +55,10 @@ _ADDRESS = re.compile(r'R([1-9]\d*)C([1-9]\d*)\Z')
 _HEADER = b'MOXCEL\x00\x08\x00\x01\x00\x0c\x00\xef\xbb\xbf'
 _BLOCK = 64 * 1024
 _ZERO_GUID = '00000000-0000-0000-0000-000000000000'
+_GANTT_GUID = 'e5fdc112-5c84-4a16-9728-72b85692b6e2'
+STYLE_PALETTES = {0:'fonts', 1:'lines', 2:'lines', 3:'lines', 4:'lines', 5:'colors',
+                  10:'colors', 11:'colors', 13:'colors', 23:'types', 24:'formats',
+                  25:'controls', 32:'formats', 34:'masks', 35:'pictures'}
 
 
 class Atom(str):
@@ -352,11 +360,11 @@ class Reader:
             keep = count < prefix
             kind = fields[1] if chart and len(fields)>1 else None
             if kind==10 and count==12:
-                self._chart_payload()
+                self._chart_payload(str(fields[11]).lower()==_GANTT_GUID)
                 item = None
             elif count>=12 and kind in (5,10):
                 item = self.value(True,1)
-                if type(item) is not int or (count==13 and item!=0):
+                if type(item) is not int or (count==13 and item not in ((0,) if kind==10 else (0,1))):
                     raise Invalid('Invalid MXL drawing tail.')
             else:
                 item = self.value(keep, 1)
@@ -371,24 +379,45 @@ class Reader:
             if separator != b',':
                 raise Invalid('Invalid MXL record delimiter.')
 
-    def _chart_payload(self):
-        """Known outer chart records; skip only their bounded opaque payload."""
+    def _chart_mark(self, expected):
         self.ws()
-        if self.source[self.p:self.p+1] != b'{':
-            raise Invalid('Missing MXL chart payload.')
+        if self.source[self.p:self.p+1] != expected:
+            raise Invalid('Invalid MXL chart delimiter.')
         self.p += 1
+
+    def _chart_payload(self, gantt=False):
+        """Known outer chart records; skip only their bounded opaque payload."""
+        self._chart_mark(b'{')
+        self.ws()
+        start = self.p
+        if gantt and self.source[self.p:self.p+1] == b'{':
+            self.p += 1
+            wrapped = self.value(True, 3) == 19
+            if wrapped:
+                self._chart_mark(b',')
+                self._chart_mark(b'{')
+                if self.value(True, 4) != 0:
+                    raise Unsupported('Unrecognized MXL Gantt data header.')
+                self._chart_mark(b',')
+                self._chart_data(wrapped=True)
+                for _ in range(31):
+                    self._chart_mark(b',')
+                    self.value(False, 3)
+                self._chart_mark(b'}')
+                self._chart_mark(b'}')
+                return
+            self.p = start
+        self._chart_data()
+
+    def _chart_data(self, *, wrapped=False):
         if self.value(True,2) != [11]:
             raise Unsupported('Unrecognized MXL chart header.')
-        self.ws()
-        if self.source[self.p:self.p+1] != b',':
-            raise Invalid('Incomplete MXL chart payload.')
-        self.p += 1
-        self.ws()
-        if self.source[self.p:self.p+1] != b'{':
-            raise Invalid('Missing MXL chart data record.')
-        self.p += 1
+        self._chart_mark(b',')
+        self._chart_mark(b'{')
         version = self.value(True,3)
-        lengths = {74:{214:203,215:204},75:{222:203,289:270}}
+        lengths = ({74:{215:204}} if wrapped else
+                   {74:{214:203,215:204,245:234,277:266},75:{222:203,289:270}})
+        required = {(74,215),(74,245),(74,277),(75,289)}
         if type(version) is not int or version not in lengths:
             raise Unsupported('Unrecognized MXL chart data layout.')
         count = 1
@@ -412,7 +441,7 @@ class Reader:
             if count>max(lengths[version]):
                 raise Unsupported('Unrecognized MXL chart data field count.')
         if (count not in lengths[version] or omitted not in ([],[lengths[version][count]]) or
-                (version,count) in ((74,215),(75,289)) and omitted!=[lengths[version][count]]):
+                (version,count) in required and omitted!=[lengths[version][count]]):
             raise Unsupported('Unrecognized MXL chart data field count.')
         self.ws()
         if self.source[self.p:self.p+1] != b'}':
@@ -499,9 +528,10 @@ def _selected_text(pairs, language):
     return next(iter(selected), '') if len(selected) <= 1 else None
 
 
-def _language(value):
+def _language(value, version=12):
     if (not isinstance(value, list) or len(value) < 5 or not _text(value[0])
-            or not _text(value[1]) or value[2] != 1 or not _natural(value[3])
+            or not _text(value[1]) or type(value[2]) is not int
+            or value[2] not in ((0,1) if version==12 else (1,)) or not _natural(value[3])
             or len(value) != 5 + value[3]*3 or value[-1] != 0
             or not all(_text(v) for v in value[4:-1])):
         raise Unsupported('Unrecognized MXL language settings.')
@@ -516,6 +546,8 @@ def _typed(value):
     if not isinstance(value, list) or not value or not _text(value[0]):
         raise Invalid('Invalid MXL typed value.')
     tag = value[0]
+    if tag == 'U' and len(value) != 1:
+        raise Invalid('Invalid MXL undefined value.')
     if tag == 'S' and (len(value) != 2 or not _text(value[1])):
         raise Invalid('Invalid MXL string value.')
     if tag == 'B' and (len(value) != 2 or type(value[1]) is not int or value[1] not in (0,1)):
@@ -546,6 +578,13 @@ class Cell:
     max_style: int = 0
     formatted: list | None = None
     note: bool = False
+    control: bool = False
+    picture_parameter: str | None = None
+    note_styles: tuple = ()
+    drilldown: list | None = None
+    drilldown_parameter: str | None = None
+    note_text: list | None = None
+    note_drawing: list | None = None
 
 
 def _cell(cell, version, depth=0):
@@ -556,7 +595,7 @@ def _cell(cell, version, depth=0):
         raise Invalid('Invalid MXL cell record.')
     mask, style = cell[:2]
     result = Cell(mask, style, max_style=style)
-    if mask & ~62:
+    if mask & ~(127 if version==12 else 62):
         # The record boundary is known, but an unknown field can change
         # its data/representation semantics. It is not an empty cell.
         result.known = False
@@ -571,17 +610,27 @@ def _cell(cell, version, depth=0):
         pos += 1
         return value
 
+    if mask & 1:
+        if type(flag := take()) is not int or flag != 1 or take() is not _BINARY:
+            raise Invalid('Invalid MXL cell control record.')
+        result.control = True
     if mask & 2:
         result.value = _typed(take())
     if mask & 4:
-        _typed(take())  # drilldown, not display
-    if mask & 8 and not _text(take()):
-        raise Invalid('Invalid MXL drilldown parameter.')
+        result.drilldown = _typed(take())
+    if mask & 8:
+        result.drilldown_parameter = take()
+        if not _text(result.drilldown_parameter):
+            raise Invalid('Invalid MXL drilldown parameter.')
+    if mask & 64:
+        result.picture_parameter = take()
+        if not _text(result.picture_parameter):
+            raise Invalid('Invalid MXL cell picture parameter.')
     if mask & 16:
         result.localized = _localized(take())
     if mask & 32:
         result.note=True
-        _localized(take())
+        result.note_text = _localized(take())
         flag = take()
         if type(flag) is not int or flag not in (0,1):
             raise Invalid('Invalid MXL note flag.')
@@ -589,8 +638,10 @@ def _cell(cell, version, depth=0):
             note = take()
             if not isinstance(note, list) or len(note) < 12 or note[1] != 6:
                 raise Unsupported('Unrecognized MXL note drawing.')
-            result.max_style = max(result.max_style,
-                _cell(note[0], version, depth+1).max_style)
+            nested = _cell(note[0], version, depth+1)
+            result.max_style = max(result.max_style, nested.max_style)
+            result.note_styles = (nested.style, *nested.note_styles)
+            result.note_drawing = note
     if mask & 16 and version >= 10:
         flag = take()
         if type(flag) is not int or flag not in (0,1):
@@ -614,11 +665,14 @@ class Style:
     type_index: int | None = None
     format_index: int | None = None
     control_index: int | None = None
+    picture_index: int = 0
 
 
-def _presentation(cell, style, language):
+def _presentation(cell, style, language, template=False):
     if not cell.known:
         raise Unsupported('Unrecognized MXL cell layout.')
+    if cell.control:
+        return (True if cell.mask & 18 or style.contains_value else None), None
     data = bool(cell.mask & 18 or style.contains_value)
     if not data:
         return False, ''
@@ -630,6 +684,8 @@ def _presentation(cell, style, language):
     if cell.value is not None and cell.localized is None and cell.value[0] == 'S':
         return data, cell.value[1].replace('\r\n','\n')
     if cell.localized is not None and cell.value is None and not style.contains_value:
+        if template and style.fill_type in (1,2) and any(code=='' for code,_ in cell.localized):
+            return data, None
         text = _selected_text(cell.localized, language)
         return data, None if text is None else text.replace('\r\n','\n')
     return data, None
@@ -642,31 +698,38 @@ class Grid:
     styles: tuple
     boundary_style: int | None = None
     columns: tuple = ()
+    format_index: int = 0
+    outside: tuple = ()
 
 
-def _grid(grid, *, detailed=False):
+def _grid(grid, *, detailed=False, version=11, memory=None):
     if (not isinstance(grid, list) or len(grid) < 4 or not _natural(grid[0])
-            or grid[1] != 0 or not _guid(grid[2]) or not _natural(grid[3])
+            or not _natural(grid[1]) or version<12 and grid[1]!=0
+            or not _guid(grid[2]) or not _natural(grid[3])
             or len(grid) != 4+grid[3]*2):
         raise Unsupported('Unrecognized MXL column grid.')
-    last, styles, boundary = -1, set(), None
+    last, styles, boundary = (-2 if version==12 else -1), set(), None
     guid=str(grid[2]).lower()
-    columns=[]
+    if memory is not None:
+        memory.retain(320+(grid[3]*128 if detailed or version==12 else grid[3]*64))
+    columns, outside = [], []
     for i in range(4, len(grid), 2):
         col, style = grid[i:i+2]
-        if not _natural(col) or not last < col <= grid[0] or not _natural(style):
+        if type(col) is not int or not last < col or not _natural(style):
             raise Invalid('Invalid MXL column grid entries.')
         last = col
-        if col==grid[0]:
+        if col<0 or col>=grid[0]:
             # A real multi-grid invoice has a final service style at width.
             # It is not a column and cannot inherit a cell value or picture.
-            if not grid[0] or guid==_ZERO_GUID or i+2!=len(grid):
+            if version<12 and (col!=grid[0] or not grid[0] or guid==_ZERO_GUID or i+2!=len(grid)):
                 raise Invalid('Invalid MXL column grid entries.')
-            boundary=style
+            if col==grid[0]:
+                boundary=style
+            outside.append((col,style))
         else:
             styles.add(style)
             if detailed:columns.append((col,style))
-    return Grid(guid, grid[0], tuple(sorted(styles)), boundary, tuple(columns))
+    return Grid(guid, grid[0], tuple(sorted(styles)), boundary, tuple(columns), grid[1], tuple(outside))
 
 
 def _names(value, *, footer=False):
@@ -677,71 +740,111 @@ def _names(value, *, footer=False):
         raise Invalid('Invalid MXL named item.')
 
 
-def _picture(r):
+def _picture(r, *, capture=None):
     previous=r.picture_capture
-    captured=[] if r.detail is not None and r.detail.get('images') else None
+    if capture is None:
+        capture = r.detail is not None and r.detail.get('images')
+    captured=[] if capture else None
     r.picture_capture=captured
-    try:fields, count = r.record(10)
+    try:fields, count = r.record(13)
     finally:r.picture_capture=previous
-    if (count != 10 or fields[0] != 4 or type(fields[1]) is not int
+    if r.version == 9 and count == 8 and fields == [3,0,[0],'',-1,-1,1,0]:
+        return None
+    if (count not in (9,10,13) or fields[0] != 4 or type(fields[1]) is not int
             or not isinstance(fields[2], list) or not _text(fields[3])
-            or any(type(v) is not int for v in fields[4:7])
-            or not isinstance(fields[7], list) or fields[7] != [_BINARY]
-            or type(fields[8]) is not int or not _text(fields[9])):
+            or any(type(v) is not int for v in fields[4:7]) or not _text(fields[-1])):
+        raise Unsupported('Unrecognized MXL picture record.')
+    kind, ref, name = fields[1:4]
+    if r.version==12 and count==9 and kind in (0,1) and not name and fields[7:]==[0,'']:
+        if kind==0 and ref==[0]:
+            return None
+        if kind==1 and len(ref)==2 and ref[0]==0 and _guid(ref[1]):
+            return dict(resource=dict(kind='common_picture',uuid=str(ref[1]).lower()),
+                        content_status='unavailable',_parameters=tuple(fields[4:8]))
+    if (r.version==12 and count==13 and kind==2 and ref==[0] and name
+            and all(type(value) is int for value in fields[7:12])):
+        return dict(resource=dict(kind='platform_resource',uri=name,selector=fields[10]),
+                    content_status='unavailable',_parameters=tuple(fields[4:12])+ (fields[12],))
+    if (count!=10 or r.version==12 and (kind!=3 or ref!=[0] or name or fields[8:10]!=[0,'']) or fields[7]!=[_BINARY]
+            or type(fields[8]) is not int):
         raise Unsupported('Unrecognized MXL picture record.')
     if captured is not None:
         if len(captured)!=1:raise Invalid('An MXL picture does not have one binary resource.')
-        return captured[0]
+        return dict(captured[0], _parameters=tuple(fields[4:7])+(fields[8],fields[9]))
 
 
-def _tail(r):
+def _style_fields(record):
+    if (not isinstance(record,list) or not record or not _natural(record[0])
+            or len(record)!=1+record[0].bit_count()):
+        raise Invalid('Invalid MXL style dictionary record.')
+    mask = record[0]
+    return dict(zip((i for i in range(mask.bit_length()) if mask >> i & 1),record[1:]))
+
+
+def _tail(r, defaults, cell_styles, drawing_styles):
     """Consume the known metadata and seven counted palettes, in order."""
     names=r.take();_names(names)
-    _retain(r,'names',names)
+    printing_only = r.detail is not None and r.detail.get('printing_only')
+    if not printing_only:
+        _retain(r,'names',names)
     name, settings, area = r.take(), r.take(), r.take()
     if not _text(name) or not isinstance(settings, list) or not isinstance(area,list) or len(area)!=6:
         raise Unsupported('Unrecognized MXL document metadata.')
-    for _ in range(10):
-        if type(r.take()) is not int:
-            raise Invalid('Invalid MXL metadata flag.')
+    _retain(r,'print_key',name)
+    repeats = [r.take() for _ in range(4)]
+    repeat_flag = r.take()
+    repeat_grid = None
+    if r.version==12 and (type(repeat_flag) is not int or repeat_flag not in (0,1)):
+        raise Unsupported('Unrecognized MXL repeated column flag.')
+    if r.version==12 and repeat_flag==1:
+        guid = r.take()
+        if not _guid(guid):
+            raise Invalid('Invalid MXL repeated column grid.')
+        repeat_grid = str(guid).lower()
+    reserved_and_colors = [r.take() for _ in range(5)]
+    if any(type(value) is not int for value in (*repeats,repeat_flag,*reserved_and_colors)):
+        raise Invalid('Invalid MXL metadata flag.')
+    _retain(r,'group_and_header_color_slots',reserved_and_colors[1:])
+    _retain(r,'print_settings',(settings,area,repeats,repeat_grid))
 
-    styles = [Style()]
-    style_records=[{}] if r.detail is not None else None
+    styles = []
+    style_records=[] if r.detail is not None else None
     refs = {}
-    indexed_bits = {0:'fonts',1:'lines',2:'lines',3:'lines',4:'lines',
-                    5:'colors',10:'colors',11:'colors',13:'colors',
-                    23:'types',24:'formats',25:'controls',35:'pictures'}
-    for _ in range(r.count()):
-        record = r.take()
-        if (not isinstance(record,list) or not record or not _natural(record[0])
-                or len(record)!=1+record[0].bit_count()):
-            raise Invalid('Invalid MXL style dictionary record.')
-        mask = record[0]
-        values = dict(zip((i for i in range(mask.bit_length()) if mask >> i & 1),record[1:]))
-        for bit, palette in indexed_bits.items():
-            if bit in values:
-                index = values[bit]
-                if not _natural(index):
-                    raise Invalid('Invalid MXL palette reference.')
-                refs[palette] = max(refs.get(palette,-1),index)
+    style_count = r.count()
+    for number in range(style_count+1):
+        values = defaults if number==0 else _style_fields(r.take())
+        for bit, index in values.items():
+            palette = STYLE_PALETTES.get(bit)
+            if (palette is None or bit in (32,34) and r.version<12
+                    or bit in (2,3,4) and number in drawing_styles and number not in cell_styles):
+                continue
+            if not _natural(index):
+                raise Invalid('Invalid MXL palette reference.')
+            refs[palette] = max(refs.get(palette,-1),index)
         if values.get(22,0) not in (0,1) or not _natural(values.get(15,0)):
             raise Invalid('Invalid MXL cell style flags.')
-        if any(bit in values and (type(values[bit]) is not int or values[bit] not in (0,1)) for bit in (16,32)):
+        bool_bits = (16,32) if r.version<12 else (16,)
+        if any(bit in values and (type(values[bit]) is not int or values[bit] not in (0,1)) for bit in bool_bits):
             raise Unsupported('Unrecognized MXL saved style flag.')
         styles.append(Style(values.get(22,0)==1, values.get(15,0),
-                            values.get(23),values.get(24),values.get(25)))
+                            values.get(23),values.get(24),values.get(25),values.get(35,0)))
         if style_records is not None:
             r.memory.retain(_size(values,r.deadline,r.closed)+32)
-            style_records.append(values)
+            style_records.append(values if number else {})
         r.memory.retain(128)
     counts = {'lines': r.line_count}
     palettes={} if r.detail is not None else None
+    header_pictures = set()
+    if printing_only:
+        for cell in r.detail['headers']:
+            if 0 < cell.style < len(style_records) and (index:=style_records[cell.style].get(35)):
+                header_pictures.add(index)
     for palette in ('fonts','formats','types','controls','colors','pictures'):
         count = counts[palette] = r.count()
         recorded=[] if palettes is not None else None
-        for _ in range(count):
+        for index in range(count):
             if palette == 'pictures':
-                picture=_picture(r)
+                picture=_picture(r, capture=index+1 in header_pictures if printing_only else None)
                 if recorded is not None:
                     r.memory.retain(_size(picture,r.deadline,r.closed)+32)
                     recorded.append(picture)
@@ -790,18 +893,51 @@ def _tail(r):
                 r.memory.retain(_size(value,r.deadline,r.closed)+32)
                 recorded.append(value)
         if palettes is not None:palettes[palette]=recorded
+    first, second = r.take(), r.take()
+    if first==0 and second==0 and _text(r.take()) and r.take()==0:
+        footer = r.take()
+        length = 29
+    elif r.version==12 and first==1 and second==0:
+        footer, reserved, footer_text = r.take(), r.take(), r.take()
+        if reserved!=0 or not _text(footer_text):
+            raise Unsupported('Unrecognized MXL document footer.')
+        length = 30
+    else:
+        raise Unsupported('Unrecognized MXL document footer.')
+    if (not isinstance(footer,list) or len(footer)!=length or footer[0]!=3
+            or any(type(value) is not int for value in footer[:4])):
+        raise Unsupported('Unrecognized MXL print settings.')
+    override_records = r.take()
+    _names(override_records,footer=True)
+    overrides = {}
+    for slot, value in zip(override_records[1::2],override_records[2::2]):
+        if not _natural(slot):
+            continue
+        if (isinstance(value,list) and len(value)==3 and value[:2]==[3,3] and
+                isinstance(value[2],list) and len(value[2])==1 and type(value[2][0]) is int):
+            if slot>=counts['colors'] or slot in overrides and overrides[slot]!=value:
+                raise Invalid('Invalid MXL color palette override.')
+        else:
+            value = None
+        if slot<counts['colors']:
+            overrides[slot]=value
+    if r.version==12:
+        masks = [] if palettes is not None else None
+        counts['masks'] = r.count()
+        for _ in range(counts['masks']):
+            value = r.take()
+            _localized(value)
+            if masks is not None:
+                r.memory.retain(_size(value,r.deadline,r.closed)+32)
+                masks.append(value)
+        if palettes is not None:
+            palettes['masks'] = masks
     if any(index >= counts[name]+(name=='pictures') for name,index in refs.items()):
         raise Invalid('An MXL style refers to a missing palette entry.')
     if r.detail is not None:
-        r.detail.update(style_records=style_records,palettes=palettes)
-
-    if [r.take(),r.take()] != [0,0] or not _text(r.take()) or r.take()!=0:
-        raise Unsupported('Unrecognized MXL document footer.')
-    printing = r.take()
-    if not isinstance(printing,list) or len(printing)!=29 or printing[0]!=3:
-        raise Unsupported('Unrecognized MXL print settings.')
-    _names(r.take(),footer=True)
-    for _ in range({9:5,10:5,11:6,12:7}[r.version]):
+        r.detail.update(style_records=style_records,palettes=palettes,version=r.version)
+        _retain(r,'color_overrides',overrides)
+    for _ in range({9:5,10:5,11:6,12:6}[r.version]):
         flag = r.take()
         if type(flag) is not int or flag not in (0,1):
             raise Unsupported('Unrecognized MXL document footer flag.')
@@ -861,6 +997,7 @@ class Structure:
     vertical: list
     horizontal: dict
     inherited_value: bool
+    template: bool = False
 
 
 def _groups(r, bound):
@@ -896,11 +1033,15 @@ def _structure(r):
     """Parse the complete envelope before interpreting any display values."""
     if [r.take(),r.take(),r.take()] != [8,1,r.version]:
         raise Invalid('The MXL header and root versions differ.')
-    language = _language(r.take())
+    languages = r.take()
+    language = _language(languages,r.version)
+    _retain(r,'language_settings',languages)
     defaults = r.take()
-    if not isinstance(defaults,list) or len(defaults)!=2 or not all(_natural(v) for v in defaults):
+    if r.version<12 and (not isinstance(defaults,list) or len(defaults)!=2 or not all(_natural(v) for v in defaults)):
         raise Unsupported('Unrecognized MXL grid defaults.')
+    defaults = _style_fields(defaults)
     _retain(r,'defaults',defaults)
+    printing_only = r.detail is not None and r.detail.get('printing_only')
     lines = _counted(r.take(),3,'line')
     r.line_count = lines[0]
     for i in range(1,len(lines),3):
@@ -910,55 +1051,67 @@ def _structure(r):
     del lines
     background = r.count(1)
     if background:
-        picture=_picture(r)
-        _retain(r,'background',picture)
-    max_style = 0
+        picture=_picture(r, capture=False if printing_only else None)
+        if not printing_only:
+            _retain(r,'background',picture)
+    cell_styles, drawing_styles = {0}, set()
+
+    def remember(indexes, used):
+        for index in indexes:
+            if index not in used:
+                r.memory.retain(64)
+                used.add(index)
+
     for _ in range(6):
         cell=_cell(r.take(),r.version)
-        max_style = max(max_style,cell.max_style)
+        remember((cell.style,),cell_styles)
+        remember(cell.note_styles,drawing_styles)
         if r.detail is not None:
-            r.memory.retain(128)
+            r.memory.retain(288+_size((cell.value,cell.localized,cell.formatted,cell.picture_parameter,cell.note_styles,
+                                      cell.drilldown,cell.drilldown_parameter,cell.note_text,cell.note_drawing),
+                                     r.deadline,r.closed))
             r.detail.setdefault('headers',[]).append(cell)
-    if r.take()!=0 or r.take()!=2:
+    mode, step = r.take(), r.take()
+    if mode not in ((0,1) if r.version==12 else (0,)) or step not in ((2,3) if r.version==12 else (2,)):
         raise Unsupported('Unrecognized MXL row section.')
+    _retain(r,'template_step',step)
     row_count = r.count()
     rows_start = r.p
     last_row = -1
     row_widths = []
-    inherited_styles = set()
+    inherited_styles = {0}
     for _ in range(row_count):
         row,style,count = r.index(),r.index(),r.count()
         if row<=last_row:
             raise Invalid('MXL row indexes are not increasing.')
         last_row = row
-        max_style = max(max_style,style)
-        if style not in inherited_styles:
-            r.memory.retain(64)
-            inherited_styles.add(style)
+        remember((style,),inherited_styles)
+        remember((style,),cell_styles)
+        position = r.p
         last = -1
         for _ in range(count):
             col = r.index()
             if col<=last:
                 raise Invalid('MXL column indexes are not increasing.')
             last = col
-            max_style = max(max_style,_cell(r.take(),r.version).max_style)
-        row_widths.append((row,last+1))
-        r.memory.retain(128)
-    base = _grid(r.take(),detailed=r.detail is not None)
+            cell = _cell(r.take(),r.version)
+            remember((cell.style,),cell_styles)
+            remember(cell.note_styles,drawing_styles)
+        r.memory.retain(192)
+        row_widths.append((row,style,count,last+1,position))
+    base = _grid(r.take(),detailed=r.detail is not None,version=r.version,memory=r.memory)
     if base.guid!=_ZERO_GUID:
         raise Unsupported('Unrecognized MXL base grid identifier.')
     height = r.index()
-    if last_row>=height:
+    if r.version<12 and last_row>=height:
         raise Invalid('An MXL row lies outside the document height.')
     variants, grids = [],{base.guid:base}
-    r.memory.retain(256+len(base.styles)*64)
     for _ in range(r.count()):
-        variant = _grid(r.take(),detailed=r.detail is not None)
+        variant = _grid(r.take(),detailed=r.detail is not None,version=r.version,memory=r.memory)
         if variant.guid in grids:
             raise Invalid('Duplicate MXL grid identifier.')
         variants.append(variant)
         grids[variant.guid] = variant
-        r.memory.retain(320+len(variant.styles)*64)
     width = max(g.width for g in grids.values())
     mapping = {}
     for _ in range(r.count()):
@@ -967,36 +1120,30 @@ def _structure(r):
             raise Invalid('Invalid MXL row-to-grid mapping.')
         mapping[row] = variants[variant]
         r.memory.retain(160)
-    for row,cols in row_widths:
-        if cols>mapping.get(row,base).width:
-            raise Invalid('An MXL cell lies outside its row grid.')
-    r.memory.used -= 128*len(row_widths)
-    del row_widths
     for grid in grids.values():
-        if grid.boundary_style is not None:
-            max_style=max(max_style,grid.boundary_style)
-        for style in grid.styles:
-            max_style = max(max_style,style)
-            if style not in inherited_styles:
-                r.memory.retain(64)
-                inherited_styles.add(style)
+        remember(grid.styles,inherited_styles)
+        remember((grid.format_index,),inherited_styles)
+        remember(grid.styles,cell_styles)
+        remember((grid.format_index,),cell_styles)
+        remember((style for _,style in grid.outside),cell_styles)
 
     r.index()  # drawing service id/count, not the number of following records
     picture_ref = 0
-    drawings=[] if r.detail is not None else None
+    drawings=[] if r.detail is not None and not printing_only else None
     for _ in range(r.count()):
-        prefix,count = r.record(12,chart=True)
-        if (len(prefix)!=12 or not _natural(prefix[1])
+        prefix,count = r.record(14,chart=True)
+        if (len(prefix)<12 or not _natural(prefix[1])
                 or any(type(x) is not int for x in prefix[2:11])):
             raise Invalid('Invalid MXL drawing header.')
         kind = prefix[1]
-        if kind not in (1,2,3,5,10):
+        if kind not in (1,2,3,5,7,10):
             raise Unsupported('Unrecognized MXL drawing type.')
-        if kind in (1,2,3) and count!=12 or kind in (5,10) and count!=14:
+        if kind in (1,2,3,7) and count!=12 or kind in (5,10) and count!=14:
             raise Unsupported('Unrecognized MXL drawing layout.')
-        max_style = max(max_style,_cell(prefix[0],r.version).max_style)
+        drawing = _cell(prefix[0],r.version)
+        remember((drawing.style,*drawing.note_styles),drawing_styles)
         if kind==5:
-            if not _natural(prefix[11]):
+            if not _natural(prefix[11]) or not _natural(prefix[12]):
                 raise Invalid('Invalid MXL drawing picture reference.')
             picture_ref=max(picture_ref,prefix[11])
         if kind==10 and not _guid(prefix[11]):
@@ -1004,12 +1151,22 @@ def _structure(r):
         if drawings is not None:
             r.memory.retain(_size(prefix,r.deadline,r.closed)+64)
             drawings.append(prefix)
-    if r.detail is not None:r.detail['drawings']=drawings
+    if drawings is not None:r.detail['drawings']=drawings
     row_groups=_groups(r,height)
     column_groups=_groups(r,width)
     if r.detail is not None:
         r.detail.update(row_groups=row_groups,column_groups=column_groups)
-    if [r.take(),r.take()]!=[0,0]:
+    breaks = []
+    if r.version==12:
+        count = r.count()
+        if r.detail is not None:r.memory.retain(64+count*64)
+        for _ in range(count):
+            position = r.take()
+            if type(position) is not int:
+                raise Invalid('Invalid MXL page separator.')
+            if r.detail is not None:breaks.append(position)
+    if r.detail is not None:r.detail['vertical_breaks']=breaks
+    if (r.version<12 and r.take()!=0) or r.take()!=0:
         raise Unsupported('Unrecognized MXL pre-merge sections.')
 
     ordinary,exceptions,vertical,horizontal = [],{1:[],2:[]},[],{}
@@ -1021,11 +1178,19 @@ def _structure(r):
             if not isinstance(item,list) or len(item)!=5 or any(type(v) is not int for v in item):
                 raise Invalid('Invalid MXL merge record.')
             c1,r1,c2,r2,flag = item
+            if flag not in (0,1,2):
+                raise Unsupported('Unrecognized MXL merge flag.')
+            if r.version==12 and flag==0 and height<=r1<=r2 and 0<=c1<=c2<width:
+                # Platform-resaved layouts can keep merges in unused rows.
+                # These rectangles do not intersect the declared grid.
+                continue
+            if r.version==12 and flag==2 and 0<=r1==r2<height and 0<=c1<=c2:
+                # A saved column-merge cancellation can extend past its
+                # row's grid. Only its intersection can cancel real cells.
+                c2=min(c2,widths.minimum(r1,r2)-1)
             if (not (0<=r1<=r2<height and 0<=c1<=c2<width)
                     or c2>=widths.minimum(r1,r2)):
                 raise Invalid('An MXL merged area lies outside its grid.')
-            if flag not in (0,1,2):
-                raise Unsupported('Unrecognized MXL merge flag.')
             (ordinary if flag==0 else exceptions[flag]).append((r1,c1,r2,c2))
             r.memory.retain(192)
         del widths
@@ -1046,13 +1211,37 @@ def _structure(r):
             raise Invalid('An MXL global column merge refers to an invalid grid or range.')
         horizontal.setdefault(guid,[]).append((item[0],item[2]))
         r.memory.retain(224)
-    styles,counts = _tail(r)
-    if max_style>=len(styles) or picture_ref>counts['pictures']:
+    styles,counts = _tail(r,defaults,cell_styles,drawing_styles)
+    if max(max(cell_styles),max(drawing_styles,default=0))>=len(styles) or picture_ref>counts['pictures']:
         raise Invalid('An MXL record refers to a missing style or picture.')
+    for row,row_style,count,cols,position in row_widths:
+        grid = mapping.get(row,base)
+        outside_row=row>=height
+        if not outside_row and cols<=grid.width:
+            continue
+        if r.version<12:
+            raise Invalid('An MXL cell lies outside its row grid.')
+        if outside_row and row_style and (styles[row_style].contains_value or
+                styles[row_style].control_index is not None or styles[row_style].picture_index):
+            raise Invalid('An MXL row with content lies outside the document height.')
+        r.p,r.first,r.ended = position,False,False
+        for _ in range(count):
+            col = r.index()
+            if not outside_row and col<grid.width:
+                r.next(False)
+                continue
+            cell = _cell(r.take(),r.version)
+            candidates = (styles[i] for i in (0,grid.format_index,row_style,cell.style))
+            empty_text = (outside_row and col<grid.width and mode==1 and cell.mask==16
+                          and cell.localized==[] and cell.formatted is None)
+            if (cell.mask!=0 and not empty_text or
+                    any(s.contains_value or s.control_index is not None or s.picture_index for s in candidates)):
+                raise Invalid('An MXL cell with content lies outside its row grid.')
+    r.memory.used -= 192*len(row_widths)
     if r.deferred_unsupported:raise FramedUnsupported(r.deferred_unsupported[0])
     return Structure(language,rows_start,row_count,height,width,base,variants,mapping,styles,
                      ordinary,exceptions,vertical,horizontal,
-                     any(styles[i].contains_value for i in inherited_styles))
+                     any(styles[i].contains_value for i in inherited_styles),bool(mode))
 
 
 def validate_container(path, deadline=None, budget=128*1024**2, closed=None):
@@ -1094,7 +1283,7 @@ class IntervalIndex:
             if i%128==0: check(deadline,closed)
             bucket.sort(key=lambda m:m[other])
             if any(a[other+2] >= b[other] for a,b in zip(bucket,bucket[1:])):
-                raise Unsupported('Overlapping MXL merged areas.')
+                raise GeometryUnavailable('Overlapping MXL merged areas.')
             self.buckets[key] = (tuple(m[other] for m in bucket), tuple(bucket))
 
     def query(self, coordinate, lo, hi, deadline=None, closed=None):
@@ -1119,8 +1308,8 @@ class IntervalIndex:
         for i, m in enumerate(rectangles):
             if i%128==0: check(deadline,closed)
             if any(other != m for other in self.query(m[self.axis], m[1-self.axis],m[3-self.axis],deadline,closed)):
-                raise Unsupported('Overlapping MXL merged areas.')
-        if len(set(rectangles)) != len(rectangles): raise Unsupported('Duplicate MXL merged areas.')
+                raise GeometryUnavailable('Overlapping MXL merged areas.')
+        if len(set(rectangles)) != len(rectangles): raise GeometryUnavailable('Duplicate MXL merged areas.')
 
 
 class AxisRanges:
@@ -1130,7 +1319,7 @@ class AxisRanges:
         if any(a[1]>=b[0] for a,b in zip(self.ranges,self.ranges[1:])):
             # The file itself may be valid: 1C can report different anchors
             # for the overlapping definitions. Do not invent a union/span.
-            raise Unsupported('Overlapping MXL global merged ranges.')
+            raise GeometryUnavailable('Overlapping MXL global merged ranges.')
 
     def at(self, coordinate):
         i=bisect_right(self.starts,coordinate)-1
@@ -1344,11 +1533,16 @@ def read_draft(path,deadline=None,budget=128*1024**2,closed=None):
         height=width=0
         for _ in range(structure.row_count):
             row,style,count=r.index(),r.index(),r.count()
+            grid=structure.mapping.get(row,structure.base)
             cells=[]
             for _ in range(count):
                 col=r.index()
                 cell=_cell(r.take(),r.version)
-                data,text=_presentation(cell,structure.styles[cell.style],structure.language)
+                if row>=structure.height or col>=grid.width:
+                    continue
+                data,text=_presentation(cell,structure.styles[cell.style],structure.language,structure.template)
+                if data is None:
+                    raise Unsupported('MXL data dimensions are unavailable.')
                 if not data:
                     continue
                 span=geometry.span(row,col)

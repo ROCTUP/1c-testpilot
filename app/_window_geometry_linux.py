@@ -1,12 +1,48 @@
 """X11 main-window geometry, using X-Resource rather than title matching."""
+import ctypes
+from contextlib import contextmanager
 import os
+import re
 
 from _screenshots import CaptureError
 from _html_desktop import _X11_DISPLAY
 from _window_geometry import Native
 
 
+class XTextProperty(ctypes.Structure):
+    _fields_ = [('value', ctypes.c_void_p), ('encoding', ctypes.c_ulong),
+                ('format', ctypes.c_int), ('nitems', ctypes.c_ulong)]
+
+
+@contextmanager
+def title_display():
+    """libX11 decodes WM_NAME, including legacy COMPOUND_TEXT titles."""
+    x11 = ctypes.CDLL('libX11.so.6')
+    display_type = ctypes.c_void_p
+    strings_type = ctypes.POINTER(ctypes.c_char_p)
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XOpenDisplay.restype = display_type
+    x11.XCloseDisplay.argtypes = [display_type]
+    x11.XGetWMName.argtypes = [display_type, ctypes.c_ulong, ctypes.POINTER(XTextProperty)]
+    x11.XGetWMName.restype = ctypes.c_int
+    x11.Xutf8TextPropertyToTextList.argtypes = [display_type, ctypes.POINTER(XTextProperty),
+                                               ctypes.POINTER(strings_type), ctypes.POINTER(ctypes.c_int)]
+    x11.Xutf8TextPropertyToTextList.restype = ctypes.c_int
+    x11.XFreeStringList.argtypes = [strings_type]
+    x11.XFreeStringList.restype = None
+    x11.XFree.argtypes = [ctypes.c_void_p]
+    display = x11.XOpenDisplay(None)
+    if not display:
+        raise CaptureError('window_geometry_unavailable', 'Could not open the local X11 display to read the window title.')
+    try:
+        yield x11, display, strings_type
+    finally:
+        x11.XCloseDisplay(display)
+
+
 class Linux(Native):
+    title_match_flags = re.IGNORECASE
+
     def __init__(self,req):
         super().__init__(req)
         if not _X11_DISPLAY.fullmatch(os.environ.get('DISPLAY','')):
@@ -42,6 +78,23 @@ class Linux(Native):
 
     def close(self):
         self.d.d.close()
+
+    def title(self):
+        with title_display() as (x11, display, strings_type):
+            name, strings, count = XTextProperty(), strings_type(), ctypes.c_int()
+            if not x11.XGetWMName(display, self.w.id, ctypes.byref(name)):
+                return None
+            try:
+                status = x11.Xutf8TextPropertyToTextList(display, ctypes.byref(name),
+                                                        ctypes.byref(strings), ctypes.byref(count))
+                if status < 0 or count.value < 1 or not strings or strings[0] is None:
+                    return None
+                return strings[0].decode('utf-8')
+            finally:
+                if strings:
+                    x11.XFreeStringList(strings)
+                if name.value:
+                    x11.XFree(name.value)
 
     def candidates(self,rows):
         mains=[]

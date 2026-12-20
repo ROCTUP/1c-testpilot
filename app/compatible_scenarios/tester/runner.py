@@ -12,11 +12,15 @@ import time
 
 from compatible_scenarios.shared.bsl.language import Failure, Node, Parser, VM, Structure, Map, TypeValue, NULL, walk, value_in, value_out, string
 from compatible_scenarios.shared.bsl.collections import CONSTRUCTORS, TYPE_NAMES, SortDirection
+from compatible_scenarios.tester import applications as app_bindings, spreadsheet
 from compatible_scenarios.tester.ui import Adapter, Application, MainWindow, UIObject, FUNCTIONS, METHODS, ASSERTIONS, aliases
+from compatible_scenarios.tester.platform_methods import TABLE_ARITIES
 
 
 BUILTINS = aliases([
     'call Вызвать', 'run Позвать', 'pause Пауза', 'message Сообщить',
+    'run_test RunTest ЗапуститьТест', 'pin_application PinApplication УстановитьПриложение',
+    'check_template CheckTemplate ПроверитьШаблон', 'maximize_window MaximizeWindow МаксимизироватьОкно',
     'errordescription ОписаниеОшибки',
     'stop Стоп', 'logerror ЗаписатьОшибку',
     'environmentexists СозданоОкружение', 'environmentdata ДанныеОкружения', 'registerenvironment СохранитьОкружение',
@@ -65,6 +69,7 @@ ARITIES = {
     'checkstate': (2, 5), 'checktable': (1, 4),
     'expandtreerow': (1, 2), 'collapsetreerow': (1, 2), 'gooneleveldown': (1, 2), 'goonelevelup': (1, 2),
     'call': (1, 3), 'run': (1, 3), 'pause': (1, 1), 'message': (1, 2),
+    'run_test': (1, 3), 'pin_application': (1, 1), 'check_template': (1, 4), 'maximize_window': (0, 1),
     'disconnect': (0, 1), 'parametersspace': (0, 0), 'errorinfo': (0, 0),
     'strstartswith': (2, 2), 'strendswith': (2, 2), 'strgetline': (2, 2), 'charcode': (1, 2),
     'round': (1, 3), 'min': (1, 256), 'max': (1, 256),
@@ -117,10 +122,12 @@ class Program:
     sha256: str
     adapter: str = ''
     application: str = ''
+    common: bool = False
 
 
 class Repository:
-    def __init__(self, path, roots=None, applications=None, application_name='', metadata_path=None):
+    def __init__(self, path, roots=None, applications=None, application_name='', metadata_path=None,
+                 application_bindings=None):
         self.entry = Path(path).expanduser().resolve()
         self.roots = [Path(r).expanduser().resolve() for r in (roots or [self.entry.parent])]
         if any(not r.is_dir() for r in self.roots):
@@ -128,6 +135,7 @@ class Repository:
         if not any(self.entry.is_relative_to(r) for r in self.roots):
             raise Failure('invalid_scenario_path', 'The scenario must be inside one of the supplied roots.')
         self.application_name = application_name.casefold()
+        self.application_names = {self.application_name: application_name}
         self.applications = {}
         if applications is not None and not isinstance(applications, dict):
             raise Failure('invalid_scenario', 'applications must map application names to lists of library directories.')
@@ -136,6 +144,7 @@ class Repository:
                 raise Failure('invalid_scenario', 'Each application needs a nonempty name and list of library directories.')
             if any(not isinstance(p, (str, os.PathLike)) or not str(p) for p in directories):
                 raise Failure('invalid_scenario_path', 'Application directories must be paths.')
+            display = name
             name = name.casefold()
             if name in self.applications:
                 raise Failure('ambiguous_scenario', 'Application names must be unique, ignoring case.')
@@ -146,16 +155,36 @@ class Repository:
                 if any(a.is_relative_to(b) or b.is_relative_to(a) for a in paths for b in other):
                     raise Failure('ambiguous_scenario', 'Directories of different applications must not overlap.')
             self.applications[name] = paths
+            self.application_names.setdefault(name, display)
+        self.bindings = app_bindings.load(application_bindings)
+        for key, binding in self.bindings.items():
+            self.application_names.setdefault(key, binding.name)
+        self.catalog_can_change = len(self.application_names) > 1 and bool(self.applications or self.application_name)
         self.all_roots = list(dict.fromkeys(self.roots + [p for paths in self.applications.values() for p in paths]))
         from compatible_scenarios.tester.metadata import read_file
         self.metadata = read_file(metadata_path) if metadata_path is not None else None
         self.programs, self.dependencies, self.total = {}, {}, 0
         self.dynamic_calls = []
+        self.checked = {}
+        self.checked_functions = {}
 
-    def resolve(self, name, caller, relative=False, application=None):
+    def application_owner(self, path):
+        return next((name for name, roots in self.applications.items()
+                     if any(path.is_relative_to(root) for root in roots)), None)
+
+    def named_application(self, name):
+        if not isinstance(name, str):
+            raise Failure('invalid_scenario', 'The application argument must be a name or Undefined.')
+        key = name.casefold()
+        if key not in self.application_names:
+            raise Failure('scenario_application_missing', f'Unknown scenario application {name!r}.')
+        return key
+
+    def resolve(self, name, caller, relative=False, application=None, *, catalog, test=False):
         if not isinstance(name, str) or not name or any(not s or s in ('.', '..') for s in name.split('.')) or any(c in name for c in '/\\:'):
             raise Failure('unsupported_scenario', 'Library names must be dot-separated scenario names.')
-        selected = caller.application if application is None else application
+        contextual = test or caller.common
+        selected = (catalog if contextual else caller.application) if application is None else application
         if not isinstance(selected, str):
             raise Failure('invalid_scenario', 'The application argument must be a name or Undefined.')
         selected = selected.casefold()
@@ -163,15 +192,18 @@ class Repository:
             primary = self.applications[selected]
         elif selected == self.application_name:
             primary = self.roots
+        elif application is None and contextual and selected in self.application_names:
+            primary = []
         else:
             raise Failure('scenario_application_missing', f'No library directories are configured for application {selected!r}.')
         # Tester prefixes Run's name with the caller's folder even for another application.
         folder = caller.path.parent.relative_to(caller.root) if relative else Path()
-        groups = [primary]
+        groups = [(primary, False)]
         if application is None and primary != self.roots:
-            groups.append(self.roots)
+            if not contextual or not self.application_name or self.application_name in self.applications:
+                groups.append((self.roots, True))
         candidates = []
-        for bases in groups:
+        for bases, common in groups:
             for root in bases:
                 stem = (root / folder).joinpath(*name.split('.'))
                 files = [Path(str(stem) + suffix) for suffix in ('.bsl', '.1c.bsl', '.1cm.bsl')]
@@ -181,6 +213,10 @@ class Repository:
                         resolved = candidate.resolve()
                         if not any(resolved.is_relative_to(r) for r in bases):
                             raise Failure('invalid_scenario_path', 'A library path leaves the selected application directories.')
+                        if test or contextual:
+                            owner = self.application_owner(resolved)
+                            if owner is not None and (common or owner != selected):
+                                continue
                         if resolved not in candidates: candidates.append(resolved)
             if candidates: break
         if len(candidates) != 1:
@@ -188,8 +224,7 @@ class Repository:
                           f'Expected one library scenario {name!r}; found {len(candidates)}.', path=caller.path)
         return candidates[0]
 
-    def load(self, path=None):
-        path = self.entry if path is None else path
+    def parse(self, path):
         if path in self.programs: return self.programs[path]
         if not path.is_file() or path.suffix.lower() != '.bsl':
             raise Failure('invalid_scenario_path', 'Provide an existing .bsl scenario file.', path=path)
@@ -202,7 +237,9 @@ class Repository:
         digest = hashlib.sha256(source.encode('utf-8')).hexdigest()
         root = max((r for r in self.all_roots if path.is_relative_to(r)), key=lambda p: len(p.parts))
         program = Program(path, root, [], {}, digest)
-        program.application = next((n for n, paths in self.applications.items() if root in paths), self.application_name)
+        owner = self.application_owner(path)
+        program.application = self.application_name if owner is None else owner
+        program.common = owner is None and (not self.application_name or self.application_name in self.applications)
         if digest == ID_SOURCE_SHA256:
             program.adapter = 'common_tests_id'
         else:
@@ -212,15 +249,45 @@ class Repository:
             program.tree, program.functions = Parser(source, path).parse()
             if not program.tree:
                 raise Failure('unsupported_scenario', 'The file has no executable scenario body; select a scenario, not a library/group container.', path=path)
-        self.programs[path] = program  # Permit recursive calls; execution depth is bounded.
-        for node in walk([program.tree, list(program.functions.values())]):
+        self.programs[path] = program
+        return program
+
+    def load(self, path=None, *, catalog=None, variable=False):
+        path = self.entry if path is None else path
+        if catalog is None:
+            catalog = self.application_name
+        program = self.parse(path)
+        key = (path, catalog, variable)
+        if key in self.checked:
+            return program
+        self.checked[key] = variable  # Permit recursive calls; execution depth is bounded.
+        variable = self.check_nodes(program, program.tree, catalog, variable)
+        already_checked = {name for checked_path, name, _, _ in self.checked_functions if checked_path == path}
+        for name in program.functions:
+            if name not in already_checked:
+                self.check_function(program, name, catalog, variable)
+        self.checked[key] = variable
+        return program
+
+    def check_function(self, program, name, catalog, variable):
+        key = (program.path, name, catalog, variable)
+        if key not in self.checked_functions:
+            self.checked_functions[key] = variable
+            self.checked_functions[key] = self.check_nodes(program, program.functions[name], catalog, variable)
+        return self.checked_functions[key]
+
+    def check_nodes(self, program, nodes, catalog, variable):
+        path = program.path
+        for node in walk(nodes, after_children=True):
             if node.kind == 'new' and node.args[0] not in (*CONSTRUCTORS, 'array', 'массив', 'structure', 'структура', 'map', 'соответствие', 'callbackdescription', 'описаниеоповещения'):
                 raise Failure('unsupported_scenario', f'Unsupported BSL type {node.args[0]!r}.', path=path, line=node.line)
             if node.kind != 'call': continue
             target, args = node.args
             if target.kind == 'name':
                 name = target.args[0]
-                if name in program.functions: continue
+                if name in program.functions:
+                    variable = self.check_function(program, name, catalog, variable)
+                    continue
                 if name not in BUILTINS and name not in FUNCTIONS:
                     raise Failure('unsupported_scenario', f'Unsupported function {name!r}.', path=path, line=node.line)
                 canonical = BUILTINS.get(name, FUNCTIONS.get(name))
@@ -229,39 +296,69 @@ class Repository:
                 minimum, maximum = ARITIES.get(canonical, (1, 1))
                 if not minimum <= len(args) <= maximum:
                     raise Failure('unsupported_scenario', f'{name} expects {minimum}..{maximum} arguments.', path=path, line=node.line)
-                if BUILTINS.get(name) in ('call', 'run'):
-                    if (not args or args[0].kind != 'value' or not isinstance(args[0].args[0], str)
-                            or len(args) > 2 and args[2].kind != 'value'):
-                        self.dynamic_calls.append(dict(path=str(path), line=node.line))
+                if canonical == 'pin_application':
+                    variable = variable or self.catalog_can_change
+                if canonical == 'check_template' and (len(args) < 4 or args[3].kind == 'omitted' or
+                        args[3].kind == 'value' and args[3].args[0] is None):
+                    try:
+                        spreadsheet.template_path(program)
+                    except Failure as exc:
+                        exc.result.update(path=str(path), line=node.line)
+                        raise
+                if canonical in ('call', 'run', 'run_test'):
+                    test = canonical == 'run_test'
+                    index = 1 if test else 2
+                    application = args[index] if len(args) > index else None
+                    implicit = (application is None or application.kind == 'omitted' or
+                                application.kind == 'value' and application.args[0] is None)
+                    if (args[0].kind != 'value' or not isinstance(args[0].args[0], str)
+                            or not implicit and application.kind != 'value'
+                            or implicit and variable and (test or program.common)):
+                        location = dict(path=str(path), line=node.line)
+                        if location not in self.dynamic_calls:
+                            self.dynamic_calls.append(location)
+                        variable = variable or self.catalog_can_change
                         continue
-                    dependency = self.resolve(args[0].args[0], program, BUILTINS[name] == 'run',
-                                              args[2].args[0] if len(args) > 2 else None)
+                    dependency = self.resolve(args[0].args[0], program, canonical == 'run',
+                                              None if implicit else application.args[0], catalog=catalog, test=test)
                     self.dependencies[(path, name, args[0].args[0])] = dependency
-                    self.load(dependency)
+                    self.load(dependency, catalog=catalog, variable=variable)
+                    variable = self.checked[dependency, catalog, variable]
             elif target.kind == 'attr':
                 name = target.args[1]
                 if name not in VALUE_METHODS and name not in METHODS and name not in ASSERTIONS:
                     raise Failure('unsupported_scenario', f'Unsupported method {name!r}.', path=path, line=node.line)
+                action = METHODS.get(name, (None,))[0]
+                if action in TABLE_ARITIES and len(args) > TABLE_ARITIES[action]:
+                    raise Failure('unsupported_scenario', f'{name} expects at most {TABLE_ARITIES[action]} arguments.',
+                                  path=path, line=node.line)
             else: raise Failure('unsupported_scenario', 'Indirect calls are not supported.', path=path, line=node.line)
-        return program
+        return variable
 
-    def load_dynamic(self, name, caller, relative, application=None):
-        path = self.resolve(name, caller, relative, application)
-        return self.load_checked(path)
+    def load_dynamic(self, name, caller, relative, application=None, *, catalog, test=False):
+        path = self.resolve(name, caller, relative, application, catalog=catalog, test=test)
+        return self.load_checked(path, catalog=catalog)
 
-    def load_checked(self, path):
+    def load_checked(self, path=None, *, catalog=None):
         before, total, dynamic = set(self.programs), self.total, len(self.dynamic_calls)
-        try: return self.load(path)
+        checked = self.checked.copy()
+        checked_functions = self.checked_functions.copy()
+        dependencies = self.dependencies.copy()
+        try: return self.load(path, catalog=catalog)
         except Exception:
             # A rejected program must not become runnable through the recursive-load cache.
             self.programs = {p: v for p, v in self.programs.items() if p in before}
-            self.dependencies = {k: v for k, v in self.dependencies.items() if k[0] in before and v in before}
+            self.checked = checked
+            self.checked_functions = checked_functions
+            self.dependencies = dependencies
             self.total = total
             del self.dynamic_calls[dynamic:]
             raise
 
 
 class Runner:
+    evaluation_limit = 200000
+
     def __init__(self, R, client, repository, timeout, application_name='', disconnected_root=None):
         self.R, self.client, self.repository = R, client, repository
         self.deadline = time.monotonic() + timeout
@@ -269,6 +366,7 @@ class Runner:
         self.location = {}
         self.messages, self.steps, self.message_details = [], [], []
         self.diagnostics = []
+        self.catalog_application = repository.application_name
         self.previous_application_errors = {}
         self.window_close_revisions = {}
         self.metadata_cache = {}
@@ -282,6 +380,7 @@ class Runner:
         self.journal = R._state.get('_call_journal') if R.LOGGING else None
         self.globals = {'__': None, 'currentsource': None, 'текущийобъект': None,
                         'имяприложения': application_name, 'appname': application_name,
+                        'screenshotslocator': self.window_title_pattern(repository.application_name),
                         'latestseparatorsinfo': None, 'testerdynamiclistsearchwaittime': Decimal(2),
                         'testerdateformat': None,
                         'testerlanguage': None,
@@ -304,13 +403,54 @@ class Runner:
         self.special_fields_initialized = False
         self.globals['specialfields'] = self.globals['специальныеполя'] = special_fields
         self.ui = Adapter(self)
-        from compatible_scenarios.tester.connections import Connections, AppData
-        self.connections = Connections(self, disconnected_root)
-        self.connections.appdata = AppData(self.connections)
+        from compatible_scenarios.tester.connections import Connections
+        self.connections = Connections(self, disconnected_root, application_name=repository.application_name)
         self.globals['appdata'] = self.globals['свойстваприложения'] = self.connections.appdata
         if self.connections.detached:
             self.globals['app'] = self.globals['приложение'] = None
             self.globals['mainwindow'] = self.globals['главноеокно'] = None
+
+    def window_title_pattern(self, application):
+        binding = self.repository.bindings.get(application)
+        return binding.title_pattern if binding is not None else ''
+
+    def attach_application(self, name, target, *, nested=False):
+        self.connections.select_application(name, target, nested=nested)
+        self.globals['appdata'] = self.globals['свойстваприложения'] = self.connections.appdata
+        self.globals['appname'] = self.globals['имяприложения'] = self.repository.application_names[name]
+        self.globals['screenshotslocator'] = self.window_title_pattern(name)
+        self.globals['__'] = None
+        self.globals['ignoreerrors'] = self.globals['игнорироватьошибки'] = False
+        self.clear_source()
+
+    def clear_source(self):
+        self.ui.current = None
+        self.globals['currentsource'] = self.globals['текущийобъект'] = None
+
+    def pin_application(self, value):
+        name = self.repository.named_application(value)
+        if self.connections.application != name:
+            target = self.connections.application_target(name)
+            self.attach_application(name, target)
+        self.catalog_application = name
+
+    def run_test(self, vm, args):
+        application = args[1] if len(args) > 1 else None
+        if application is not None:
+            application = self.repository.named_application(application)
+        origin = dict(path=str(vm.program.path), line=vm.line)
+        try:
+            program = self.repository.load_dynamic(args[0], vm.program, False, application,
+                                                   catalog=self.catalog_application, test=True)
+            selected = self.catalog_application if program.common else program.application
+            target = self.connections.application_target(selected)
+            self.attach_application(selected, target, nested=True)
+            self.execute(program, None, nested_test=True)
+        except Failure as exc:
+            exc.result.setdefault('call_stack', []).append(origin)
+            raise
+        finally:
+            self.location = origin
 
 
     def initial_locals(self, parameter):
@@ -384,7 +524,8 @@ class Runner:
     def tick(self, path, line):
         self.location = dict(path=str(path), line=line)
         self.ticks += 1
-        if self.ticks > 200000: raise Failure('scenario_limit', 'Scenario exceeded 200000 evaluation steps.', **self.location)
+        if self.ticks > self.evaluation_limit:
+            raise Failure('scenario_limit', f'Scenario exceeded {self.evaluation_limit} evaluation steps.', **self.location)
         if time.monotonic() >= self.deadline: raise Failure('scenario_timeout', 'Scenario deadline expired.', **self.location)
         if not self.connections.detached and (getattr(self.client, 'closed', False) or getattr(self.client, '_interrupted', False)):
             raise Failure('connection_closed', 'The scenario connection was closed.', **self.location)
@@ -460,7 +601,7 @@ class Runner:
     def check_application_error(self, path, line):
         """Tester Compiler.addCheck / Debugger.ErrorCheck at statement boundaries."""
         from compatible_scenarios.shared.bsl.language import boolean
-        if (self.connections.detached or boolean(self.globals['ignoreerrors'])
+        if (not self.automatic_checks() or boolean(self.globals['ignoreerrors'])
                 or boolean(self.globals['игнорироватьошибки'])):
             return
         self.tick(path, line)
@@ -489,7 +630,11 @@ class Runner:
             self.tick(self.location.get('path', self.repository.entry), self.location.get('line', 1))
             time.sleep(min(.1, max(0, min(end, self.deadline)-time.monotonic())))
 
-    def execute(self, program, parameter):
+    def automatic_checks(self):
+        return (not self.connections.detached and
+                (not self.connections.application_context or self.connections.appdata['Connected']))
+
+    def execute(self, program, parameter, *, nested_test=False):
         previous = self.ui.current
         previous_client = self.client
         previous_window = previous.data['key'].split('.', 1)[0] if previous is not None else None
@@ -501,19 +646,38 @@ class Runner:
             parameter = value_in(json.loads(parameter))
         vm = VM(self, program, parameter)
         result = vm.run()
-        if not self.connections.detached and vm.env['standardprocessing'] and vm.env['стандартнаяобработка']:
-            self.ui.call('checkerrors', [])
-            if previous_client is not self.client: previous = None
-            if previous is not None and self.ui.window_close_revision(previous_window) != previous_close:
-                previous = None
-            if previous is not None and previous is not self.ui.current: self.ui.call('with', [previous])
-            self.ui.current = previous
-            self.globals['currentsource'] = self.globals['текущийобъект'] = previous
+        if vm.env['standardprocessing'] and vm.env['стандартнаяобработка']:
+            if self.automatic_checks():
+                try:
+                    self.ui.call('checkerrors', [])
+                except Failure as exc:
+                    if nested_test:
+                        exc.result.setdefault('path', str(program.path))
+                        exc.result.setdefault('line', vm.line)
+                    raise
+            if nested_test:
+                self.clear_source()
+            elif not self.connections.detached:
+                if previous_client is not self.client: previous = None
+                if previous is not None and self.ui.window_close_revision(previous_window) != previous_close:
+                    previous = None
+                if previous is not None and previous is not self.ui.current: self.ui.call('with', [previous])
+                self.ui.current = previous
+                self.globals['currentsource'] = self.globals['текущийобъект'] = previous
         return result
 
     def call(self, name, args, vm):
         if name in FUNCTIONS: return self.ui.call(name, args)
         builtin = BUILTINS[name]
+        if builtin == 'run_test':
+            return self.run_test(vm, args)
+        if builtin == 'pin_application':
+            return self.operation('pin_application', dict(application=args[0]), lambda: self.pin_application(args[0]))
+        if builtin == 'check_template':
+            return spreadsheet.check(self.ui, vm.program, args)
+        if builtin == 'maximize_window':
+            from compatible_scenarios.tester.windows import maximize
+            return maximize(self.ui, args[0] if args else None)
         if builtin == 'testingid':
             from compatible_scenarios.tester.identifiers import next_id
             return self.operation('testing_id', {}, lambda: next_id(self.deadline))
@@ -608,7 +772,8 @@ class Runner:
             return TypeValue(kind)
         if builtin in ('call', 'run'):
             try:
-                program = self.repository.load_dynamic(args[0], vm.program, builtin == 'run', args[2] if len(args) > 2 else None)
+                program = self.repository.load_dynamic(args[0], vm.program, builtin == 'run',
+                                                       args[2] if len(args) > 2 else None, catalog=self.catalog_application)
                 return self.execute(program, args[1] if len(args) > 1 else None)
             except Failure as exc:
                 exc.result.setdefault('call_stack', []).append(dict(path=str(vm.program.path), line=vm.line))
@@ -665,7 +830,7 @@ def scenario_name(path, directory):
     return '.'.join([*parts, name])
 
 
-def suite_inputs(path, roots, applications=None, application_name='', metadata_path=None):
+def suite_inputs(path, roots, applications=None, application_name='', metadata_path=None, application_bindings=None):
     excluded, excluded_count = [], 0
     if isinstance(path, list):
         if not path or len(path) > 256:
@@ -707,7 +872,7 @@ def suite_inputs(path, roots, applications=None, application_name='', metadata_p
         raise Failure('no_scenarios', 'No scenarios were found. Folder collection requires Type="Scenario" metadata or legacy .1c.bsl files.',
                       excluded=excluded, excluded_count=excluded_count)
     selected_roots = roots or [str(p) for p in default_roots]
-    repository = Repository(files[0], selected_roots, applications, application_name, metadata_path)
+    repository = Repository(files[0], selected_roots, applications, application_name, metadata_path, application_bindings)
     for file in files:
         if not any(file.is_relative_to(r) for r in repository.roots):
             raise Failure('invalid_scenario_path', 'A scenario is outside the supplied roots.', path=file)
@@ -738,8 +903,10 @@ def execute_program(R, client, repository, program, parameters, timeout, applica
     return out, runner.connections.continuation()
 
 
-def run_suite(R, path, roots, parameters, timeout, check_only, application_name, stop_on_failure, applications=None, metadata_path=None, environments_path=None):
-    repository, files, excluded, excluded_count = suite_inputs(path, roots, applications, application_name, metadata_path)
+def run_suite(R, path, roots, parameters, timeout, check_only, application_name, stop_on_failure,
+              applications=None, metadata_path=None, environments_path=None, application_bindings=None):
+    repository, files, excluded, excluded_count = suite_inputs(path, roots, applications, application_name,
+                                                               metadata_path, application_bindings)
     repository.environments_path = environments_path
     tests = []
     for file in files:
@@ -812,7 +979,7 @@ def run_suite(R, path, roots, parameters, timeout, check_only, application_name,
 
 
 def run(R, *, path, framework='tester', parameters=None, roots=None, timeout=1800, check_only=False, application_name='', stop_on_failure=False,
-        applications=None, metadata_path=None, environments_path=None):
+        applications=None, metadata_path=None, environments_path=None, application_bindings=None):
     started, runner = time.monotonic(), None
     try:
         if framework != 'tester': raise Failure('unsupported_framework', 'Supported framework: tester.')
@@ -825,10 +992,11 @@ def run(R, *, path, framework='tester', parameters=None, roots=None, timeout=180
         if not isinstance(path, (str, os.PathLike, list)) or not path:
             raise Failure('invalid_scenario_path', 'Provide a scenario file, directory or list of files.')
         if isinstance(path, list) or Path(path).expanduser().is_dir():
-            out = run_suite(R, path, roots, parameters, timeout, check_only, application_name, stop_on_failure, applications, metadata_path, environments_path)
+            out = run_suite(R, path, roots, parameters, timeout, check_only, application_name, stop_on_failure,
+                            applications, metadata_path, environments_path, application_bindings)
             out['elapsed'] = round(time.monotonic()-started, 3)
             return out
-        repository = Repository(path, roots, applications, application_name, metadata_path)
+        repository = Repository(path, roots, applications, application_name, metadata_path, application_bindings)
         repository.environments_path = environments_path
         program = repository.load()
         sources = [dict(path=str(p.path), sha256=p.sha256, **({'adapter': p.adapter} if p.adapter else {})) for p in repository.programs.values()]

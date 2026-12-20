@@ -666,7 +666,7 @@ class Reader(O.Observation):
         if self.form_obj is None or self.form_activity(self.form_obj) is not True:
             C.fail('current_form_unavailable', 'The current work form could not be established.')
 
-    def verify(self, *, structures=True):
+    def verify(self, *, structures=True, ordered=False):
         # Only successful property witnesses justify definite results.
         for (_, prop), (obj, old) in self.flag_witnesses.items():
             if self.read_flag(obj, prop) is not old:
@@ -679,7 +679,8 @@ class Reader(O.Observation):
                 if structures is not True and key not in structures:
                     continue
                 fresh = self.structure(key, public=False)
-                if signature(fresh) != signature(rows):
+                if (signature(fresh) != signature(rows)
+                        or ordered and [o['key'] for o in fresh] != [o['key'] for o in rows]):
                     C.fail('object_state_changed', 'The observed structure changed during reading.', transient=True)
             for key, (obj, owner, source) in self.derived.items():
                 raw = self.native(source, key=owner['key'],
@@ -688,8 +689,14 @@ class Reader(O.Observation):
                 if not same(obj, O.descriptor(raw, source, owner['key'])):
                     C.fail('ref_unavailable', 'The derived object changed during reading.')
         if self.root_map is not None:
-            if signature(self.read_roots().values()) != signature(self.root_map.values()):
+            fresh = self.read_roots()
+            if signature(fresh.values()) != signature(self.root_map.values()):
                 C.fail('window_state_changed', 'The work-window collection changed.', transient=True)
+            if ordered:
+                previous = [(key, obj.get('home_page'), obj.get('is_main')) for key, obj in self.root_map.items()]
+                current = [(key, obj.get('home_page'), obj.get('is_main')) for key, obj in fresh.items()]
+                if current != previous:
+                    C.fail('window_state_changed', 'The ordered work-window collection changed.', transient=True)
         for key, forms in self.direct_forms.items():
             if signature(self.read_direct_forms(key)) != signature(forms):
                 C.fail('object_state_changed', 'The direct form collection changed during reading.', transient=True)

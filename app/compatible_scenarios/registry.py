@@ -4,7 +4,10 @@ from importlib import import_module
 from .errors import Failure
 
 
-FORMATS = {'tester': 'compatible_scenarios.tester.runner'}
+FORMATS = {
+    'tester': 'compatible_scenarios.tester.runner',
+    'vanessa': 'compatible_scenarios.vanessa.runner',
+}
 
 
 def executor(framework):

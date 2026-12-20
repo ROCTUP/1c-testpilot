@@ -11,6 +11,7 @@ import _reference_files as Files
 import _form_baselines as Forms
 import _file_comparison as FileComparison
 import _mxl_document as Documents
+import _mxl_details as Details
 import _mxl_reader as M
 import _report_table_projection as ReportTable
 import _document_exports as Export
@@ -29,7 +30,8 @@ import tc1c
 ACTIONS=dict(save_baseline='tc_form',check_baseline='tc_form',get_document_areas='tc_doc',
              get_document_images='tc_doc',compare_document='tc_doc',compare_files='tc_session')
 DOCUMENT_ACTIONS=frozenset(('get_document_areas','get_document_images','compare_document','read_document','find_text'))
-EXTENDED_PARAMS=frozenset(('source_filename','source_location','artifact_id','area_name','resolve_presentation','max_response_bytes'))
+EXTENDED_PARAMS=frozenset(('source_filename','source_location','artifact_id','area_name','resolve_presentation','max_response_bytes',
+                           'section','limit','offset'))
 SOURCE=dict(key=None,handle=None,ref=None,filename=None,export_id=None,source_filename=None,source_location=None,artifact_id=None)
 DIFF=dict(max_differences=20,max_value_chars=500,max_response_bytes=C.DEFAULT_RESPONSE,diagnostics_dir=None)
 SAVE=dict(filename=None,key=None,handle=None,ref=None,snapshot_id=None,root_key=None,root_ref=None,read_profile=None,
@@ -43,7 +45,7 @@ FILES=dict(baseline_filename=None,actual_filename=None,actual_location='manager'
            encoding='utf-8-sig',normalize_newlines=False,delimiter=',',ordered=True,columns=None,timeout=120,**DIFF)
 CATALOG=dict(SOURCE,limit=100,offset=0,timeout=120,diagnostics_dir=None,max_response_bytes=C.DEFAULT_RESPONSE)
 READ=dict(SOURCE,area=None,area_name=None,start_address=None,max_cells=1000,read_mode='native',resolve_presentation=False,
-          timeout=120,max_response_bytes=C.DEFAULT_RESPONSE)
+          timeout=120,max_response_bytes=C.DEFAULT_RESPONSE,section=None,limit=None,offset=None)
 DEFAULTS=dict(save_baseline=SAVE,check_baseline=CHECK,compare_document=DOC_COMPARE,compare_files=FILES,
               get_document_areas=dict(CATALOG,name=None),get_document_images=dict(CATALOG,image_name=None),
               read_document=dict(READ,presentation='cells',header_area=None,projection_id=None),
@@ -108,6 +110,21 @@ def validate(action,arguments,mode,*,deferred_target=False):
         elif args['format']!='auto':
             FileComparison.validate_options(args,args['format'])
         return args
+    section=args.get('section')
+    if action in ('read_document','find_text'):
+        if section is None:
+            if args['limit'] is not None or args['offset'] is not None:
+                C.fail('invalid_arguments','limit and offset require an MXL section.')
+        else:
+            C.enum(section,'section',Details.SECTIONS if action=='read_document' else Details.TEXT_SECTIONS)
+            if args['read_mode']!='export' or args.get('presentation','cells')!='cells' or args['resolve_presentation']:
+                C.fail('invalid_arguments','An MXL section requires read_mode=export without table presentation or live value resolution.')
+            if any(args.get(k) is not None for k in ('start_address','header_area','projection_id')) or args['max_cells']!=READ['max_cells']:
+                C.fail('invalid_arguments','Page an MXL section with limit and offset.')
+            if section in Details.GLOBAL_SECTIONS and (args['area'] is not None or args['area_name'] is not None):
+                C.fail('invalid_arguments','This MXL section describes the whole document. Omit area and area_name.')
+            args['limit']=CATALOG['limit'] if args['limit'] is None else args['limit']
+            args['offset']=CATALOG['offset'] if args['offset'] is None else args['offset']
     if action=='read_document':
         C.enum(args['presentation'],'presentation',('cells','table'))
         if args['presentation']!='table' and (args['header_area'] is not None or args['projection_id'] is not None):
@@ -159,14 +176,16 @@ def validate(action,arguments,mode,*,deferred_target=False):
     if 'area' in args and args['area'] is not None:
         Documents.rectangle(args['area'])
         if args.get('area_name'):C.fail('invalid_arguments','Use area or area_name, not both.')
-    if action in ('get_document_areas','get_document_images'):
+    if action in ('get_document_areas','get_document_images') or section is not None:
         C.integer(args['limit'],'limit',1,1000);C.integer(args['offset'],'offset',0,2**31-1)
         if args['offset'] and args['export_id'] is None:C.fail('invalid_arguments','Continue a saved catalog using its export_id.')
+        if action=='find_text':C.text(args['text'],'text',limit=1000000);C.enum(args['match'],'match',('contains','exact'))
     elif action=='compare_document':
         if not args['baseline_filename'] or not args['baseline_filename'].lower().endswith('.mxl'):C.fail('invalid_arguments','baseline_filename must be an existing MXL file on the manager.')
         C.enum(args['comparison_mode'],'comparison_mode',('equals','contains'))
-        C.enum(args['cell_mode'],'cell_mode',('stored','presentation'));C.enum(args['image_mode'],'image_mode',('bytes','pixels'))
-        if args['compare'] is None:args['compare']=[s for s in Documents.SECTIONS if s!='formatting' and (s!='dimensions' or args['comparison_mode']=='equals')]
+        C.enum(args['cell_mode'],'cell_mode',('stored','presentation'));C.enum(args['image_mode'],'image_mode',('bytes','pixels','stored'))
+        if args['compare'] is None:
+            args['compare']=[s for s in Documents.DEFAULT_SECTIONS if s!='dimensions' or args['comparison_mode']=='equals']
         if set(C.unique_strings(args['compare'],'compare'))-set(Documents.SECTIONS):C.fail('invalid_arguments','Unknown document comparison section.')
         if args['resolve_presentation'] and (args['cell_mode']!='presentation' or 'cells' not in args['compare']):
             C.fail('invalid_arguments','resolve_presentation requires cell_mode=presentation and cells comparison.')
@@ -211,6 +230,7 @@ def _exception(exc):
     if isinstance(exc,(A.ArtifactError,Export.F.Unavailable,_connections.ConnectionError)):return exc.result()
     if isinstance(exc,N.Failure):return dict(ok=False,code=exc.code,error=str(exc),**exc.details)
     if isinstance(exc,M.Invalid):return dict(ok=False,code='invalid_mxl',error=str(exc))
+    if isinstance(exc,M.Cancelled):return dict(ok=False,code='operation_cancelled',error=str(exc))
     if isinstance(exc,M.Unsupported):return dict(ok=False,code='mxl_structure_unavailable',error=str(exc))
     if isinstance(exc,TimeoutError):return dict(ok=False,code='reference_io_timeout',error=str(exc))
     if isinstance(exc,tc1c.OperationError):return exc.result()
@@ -281,9 +301,10 @@ def document_source(S,c,args,deadline,budget,closed,receipt):
         if source is not None:source.release()
 
 
-def _load_document(source,budget,deadline,closed,pixels=False):
+def _load_document(source,budget,deadline,closed,pixels=False,*,sections=(),keep_areas=False):
     # Only immutable private copies reach the existing MXL grammar.
-    return Documents.read(source.path,budget=budget,deadline=deadline,closed=closed,pixels=pixels)
+    return Documents.read(source.path,budget=budget,deadline=deadline,closed=closed,pixels=pixels,
+                          sections=sections,keep_areas=keep_areas)
 
 
 def _display(S,c,model,source,args,deadline,budget,closed):
@@ -310,41 +331,58 @@ def _display(S,c,model,source,args,deadline,budget,closed):
 def document_action(S,c,action,args,deadline,closed):
     storage=S._document_export_storage();budget=storage.memory_bytes
     receipt={};tx=Delivery.CURRENT.get()
+    detail_section=args.get('section')
     with ExitStack() as stack:
         baseline=None;expected=None;source=None
         try:
-            pixels=args.get('image_mode')=='pixels' and 'images' in args.get('compare',())
+            sections=frozenset(args.get('compare',()))
+            if detail_section:sections=frozenset((detail_section,))
+            metadata_only=bool(sections) and sections<=Details.GLOBAL_SECTIONS
+            area_catalog=action=='get_document_areas' or 'areas' in sections and sections<=Details.GLOBAL_SECTIONS|{'areas'}
+            keep_areas=area_catalog or 'areas' in sections or bool(sections & Details.GLOBAL_SECTIONS and
+                                                                  (args.get('area') or args.get('area_name')))
+            needed=sections or frozenset(({'get_document_areas':'areas','get_document_images':'images'}.get(action,'cells'),))
+            pixels=args.get('image_mode')=='pixels' and 'images' in sections
             if action=='compare_document':
                 baseline=stack.enter_context(Files.manager_copy(S,args['baseline_filename'],deadline))
-                expected=_load_document(baseline,budget//2,deadline,closed,pixels)
+                expected=_load_document(baseline,budget//2,deadline,closed,pixels,sections=sections,keep_areas=keep_areas)
                 # Validate baseline-associated rules before any SaveAs.
-                Documents.baseline_projection(expected,args)
-                expected=_display(S,c,expected,baseline,args,deadline,budget//2,closed)
+                if not metadata_only and hasattr(expected,'projection'):
+                    Documents.baseline_projection(expected,args)
+                    if expected.has_cells:expected=_display(S,c,expected,baseline,args,deadline,budget//2,closed)
             source,entry,owner,generation=stack.enter_context(document_source(S,c,args,deadline,budget,closed,receipt))
             if baseline is not None and source.origin is not None and source.origin==baseline.origin:
                 C.fail('same_comparison_file','Use independent baseline and actual documents.')
             view=(entry or {}).get('view')
-            text_view=action in ('read_document','find_text') or action=='compare_document' and args.get('cell_mode')=='presentation'
+            text_view=(action in ('read_document','find_text') and detail_section is None or
+                       action=='compare_document' and 'cells' in sections and args.get('cell_mode')=='presentation')
             same_projection=(view is None or (view.get('area'),view.get('area_name'))==(args.get('area'),args.get('area_name')))
             if text_view and not args.get('resolve_presentation') and not same_projection:
                 C.fail('invalid_export_projection','Continue with the area used when creating this immutable presentation view.')
-            use_saved=entry is not None and entry.get('extended') and not pixels and not args.get('resolve_presentation')
-            if use_saved and baseline is not None and entry['model'].size_bytes>budget//2:
-                C.fail('resource_limit','The cached document exceeds the memory available for a two-document comparison.')
-            model=entry['model'] if use_saved else _load_document(source,budget//2 if baseline else budget,deadline,closed,pixels)
-            if not use_saved and entry and not args.get('resolve_presentation') and isinstance(entry['model'],M.Sheet):
+            saved=entry['model'] if entry and entry.get('extended') else None
+            use_saved=(saved is not None and needed.issubset(getattr(saved,'loaded_sections',())) and
+                       not pixels and not args.get('resolve_presentation'))
+            model_budget=budget//2 if baseline else budget
+            if use_saved and saved.size_bytes>model_budget:
+                if not metadata_only:C.fail('resource_limit','The cached document exceeds the memory available for a two-document comparison.')
+                use_saved=False
+            model=entry['model'] if use_saved else _load_document(source,budget//2 if baseline else budget,deadline,closed,pixels,
+                                                                sections=sections,keep_areas=keep_areas)
+            text_available=text_view and model.has_cells
+            if text_available and not use_saved and entry and not args.get('resolve_presentation') and isinstance(entry['model'],M.Sheet):
                 # Known old display values were resolved from this exact copy.
                 values={f'R{r}C{c}':t for _,(_,items) in entry['model'].rows.items() for r,c,t,_ in items}
                 model=model.with_presentations(values)
-            elif not use_saved and entry and entry.get('extended') and view is not None and same_projection and not args.get('resolve_presentation'):
+            elif text_available and not use_saved and entry and entry.get('extended') and view is not None and same_projection and not args.get('resolve_presentation'):
                 values={Documents.address(cell):record['text'] for cell,record in entry['model'].cells.items() if record['text'] is not None}
                 model=model.with_presentations(values)
-            if model.size_bytes>(budget//2 if baseline else budget):
+            if model.size_bytes>model_budget:
                 C.fail('resource_limit','The document projection exceeds its assigned memory budget.')
             if action=='compare_document':
-                try:model.projection(args.get('area'),args.get('area_name'))
-                except C.Failure:pass  # compare() preserves proved missing-area mismatches.
-                else:model=_display(S,c,model,source,args,deadline,budget//2,closed)
+                if text_available and args.get('resolve_presentation'):
+                    try:model.projection(args.get('area'),args.get('area_name'))
+                    except C.Failure:pass  # compare() preserves proved missing-area mismatches.
+                    else:model=_display(S,c,model,source,args,deadline,budget//2,closed)
                 context_changed=(args.get('resolve_presentation') and
                     getattr(expected,'resolution_required',False) and getattr(model,'resolution_required',False) and
                     expected.resolution_context!=model.resolution_context)
@@ -367,7 +405,9 @@ def document_action(S,c,action,args,deadline,closed):
                 return result
             new_view=args.get('resolve_presentation') is True
             table_projection=action=='read_document' and args.get('presentation')=='table'
-            if action in ('read_document','find_text'):
+            if detail_section is not None:
+                result=Documents.detail_page(model,args,query=action=='find_text')
+            elif action in ('read_document','find_text'):
                 model=_display(S,c,model,source,args,deadline,budget,closed)
                 query=(args['text'],args['match'],args['case_sensitive']) if action=='find_text' else None
                 if not table_projection:
@@ -387,7 +427,7 @@ def document_action(S,c,action,args,deadline,closed):
                 if c is not None and (owner is not None or args.get('resolve_presentation')):
                     tx.export_transport=_html_response.transport_stamp(c)
                 tx.save_receipt=dict(receipt,read_mode='export')
-            if entry is not None and not new_view and (not table_projection or entry.get('extended')):
+            if use_saved and not new_view:
                 eid=args['export_id']
                 if tx is not None:tx.watch_baseline(storage,eid)
             else:
@@ -401,14 +441,14 @@ def document_action(S,c,action,args,deadline,closed):
             return result
         except Exception as exc:
             result=dict(receipt,**_exception(exc))
-            if args.get('presentation')=='table':
+            if args.get('presentation')=='table' or detail_section is not None:
                 if tx is not None:
                     tx.reject_candidate()
                 if source is not None:
                     result.setdefault('source_sha256',source.sha256)
                 if args.get('filename') and receipt.get('file_verified') and result.get('source_sha256'):
                     result.update(retry_source_filename=args['filename'],retry_source_location='client',
-                                  suggested_action='read_document')
+                                  suggested_action=action)
             if action=='compare_document':
                 result.setdefault('matched',None);result.setdefault('complete',False)
                 copies={name:copy for name,copy in (('expected.mxl',baseline),('actual.mxl',source)) if copy is not None}
@@ -542,7 +582,7 @@ def dispatch(S,action,arguments,*,raw=False):
                     # match on a transport that changed during observation.
                     result.update(ok=False,code='connection_changed',error='The connected client changed during the reference operation.')
                     if 'matched' in result:result.update(matched=None,complete=False)
-                    if action=='read_document' and args.get('presentation')=='table':
+                    if action=='read_document' and args.get('presentation')=='table' or args.get('section') is not None:
                         result.update(complete=False,page_coverage_complete=False,coverage_complete=False)
                         if tx is not None:tx.reject_candidate()
                         result.pop('export_id',None);result.pop('projection_id',None)
@@ -570,6 +610,11 @@ def dispatch(S,action,arguments,*,raw=False):
     if action in ('check_baseline','compare_document','compare_files') and not result.get('ok'):
         result.setdefault('matched',None);result.setdefault('complete',False)
     result=C.bounded_result(result,args['max_response_bytes'])
+    if args.get('section') is not None and result.get('code')=='response_budget_exceeded':
+        if tx is not None:tx.reject_candidate()
+        if args.get('filename') and result.get('file_verified') and result.get('source_sha256'):
+            result.update(retry_source_filename=args['filename'],retry_source_location='client',suggested_action=action)
+            result=C.bounded_result(result,args['max_response_bytes'])
     if raw:
         if tx is not None and tx.has_work:tx.note(result)
         return result

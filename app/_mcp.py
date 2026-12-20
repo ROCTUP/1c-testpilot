@@ -694,8 +694,9 @@ _SHORT_ACTION_TEXT = {
                       'answer_save_dialogs=true needs discard and answers standard No.'),
     'collapse': ('Collapse a form group or table node. Table targets: current, row_column+row_value or fields={column:text}. '
                  'Group commands need 8.3.6+, state 8.3.16+.'),
-    'compare_document': ('Compare an MXL with an approved manager baseline_filename. Sources as in get_document_areas. '
-                         'Select sections/area, ignored cells/areas/images or numeric tolerances. matched=null is unknown.'),
+    'compare_document': ('Compare MXL against baseline_filename. Opt in to notes, drilldowns, drawings, layout, formatting or '
+                         'printing in compare. layout and printing apply to the whole file. '
+                         'image_mode=stored checks saved image references. matched=null is unknown.'),
     'compare_snapshot': ('Compare snapshot_id with its original live form. Use a new snapshot after reopening. '
                          'table_changes uses saved settings and leaves rows selected.'),
     'compare_snapshots': ('Compare snapshot_id (before) and other_snapshot_id (after) of the same form/generation/scope. '
@@ -724,8 +725,9 @@ _SHORT_ACTION_TEXT = {
                   'text:"value",match:"contains"}] must match. Modes: exact (default), contains, starts_with, ends_with. '
                   'columns projects results. Clears selection, can move cursor, refuses unfinished edits. '
                   'Check complete and matches_truncated.'),
-    'find_text': ('Find literal spreadsheet cells by match=contains/exact, optionally area. Repeat the search with start_address=next_address. '
-                  'Use field address for native reading. MXL/export_id uses read_mode=export as in read_document.'),
+    'find_text': ('Find literal cell text by match=contains/exact, optionally area. Continue with start_address=next_address. '
+                  'For MXL use read_mode=export. section=notes/drawings/layout/printing searches notes, captions, group names '
+                  'or headers/footers. Continue a section with export_id and offset=next_offset.'),
     'get_active_window': ('Read active window address, title and class. Use get_child_objects for its form. '
                           'client_busy with dialog address can identify an answerable local file dialog.'),
     'get_area_text': 'Read one spreadsheet area. omit area for the current one.',
@@ -788,10 +790,10 @@ _SHORT_ACTION_TEXT = {
     'open_user_messages_panel': ('Open the addressed or active window’s message panel if closed. Requires local client and active '
                                  'window. shared Windows/Linux desktops need foreground focus, macOS needs Accessibility. '
                                  'Check opened and panel_open.'),
-    'read_document': ('Read spreadsheet cells/spans by field address. presentation=table structures report rows. Native area needs '
-                      '8.3.25+. read_mode=export uses existing MXL source_filename/artifact_id or Save As with field and absolute '
-                      'client .mxl filename (changes document filename). Continue in export mode with export_id and '
-                      'start_address=next_address. Omit field and filename.'),
+    'read_document': ('Read spreadsheet cells/spans. presentation=table structures report rows. Native area needs 8.3.25+. '
+                      'read_mode=export reads source_filename/artifact_id or saves a field to an absolute client .mxl filename. '
+                      'section=values/notes/drilldowns/drawings/layout/formatting/printing reads saved properties. '
+                      'Continue with export_id and start_address=next_address for cells or offset=next_offset for sections.'),
     'read_fields': ('Read fields on one active form without moving focus. Default properties=["text"]. Also '
                     'presentation, edit_text, flags and optional helper properties. effective checks context. TOON groups join by '
                     'zero-based index. For assertions use check_fields.'),
@@ -1038,7 +1040,7 @@ def group_dispatch(S, group, acts, pub_group, control_limiter, *, short=False, h
                 # values under the same parameter name (for example timeout).
                 if {params[i].annotation, p.annotation} == {int, float}:
                     params[i] = params[i].replace(annotation=int | float)
-                elif p.name == 'presentation' and all(typing.get_origin(a) is typing.Literal
+                elif p.name in ('presentation','section') and all(typing.get_origin(a) is typing.Literal
                         for a in (params[i].annotation, p.annotation)):
                     values = dict.fromkeys(typing.get_args(params[i].annotation) + typing.get_args(p.annotation))
                     params[i] = params[i].replace(annotation=typing.Literal[tuple(values)])

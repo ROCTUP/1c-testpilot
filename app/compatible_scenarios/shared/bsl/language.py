@@ -252,12 +252,17 @@ class Parser:
         return left
 
 
-def walk(value):
+def walk(value, *, after_children=False):
     if isinstance(value, Node):
-        yield value
-        for arg in value.args: yield from walk(arg)
+        if not after_children:
+            yield value
+        for arg in value.args:
+            yield from walk(arg, after_children=after_children)
+        if after_children:
+            yield value
     elif isinstance(value, (list, tuple)):
-        for arg in value: yield from walk(arg)
+        for arg in value:
+            yield from walk(arg, after_children=after_children)
 
 
 class Structure(dict):

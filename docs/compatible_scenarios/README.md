@@ -2,7 +2,10 @@
 
 `tc_run_compatible_scenario` в MCP и `client.run_compatible_scenario()` в Python
 запускают сценарии других систем тестирования. Параметр `framework` выбирает
-формат сценария. Сейчас поддерживается `tester`.
+формат сценария. Доступны `tester` и `vanessa`.
+
+Для `tester` параметр [`application_bindings`](tester/README.md#вложенные-тесты-и-приложения)
+связывает имена приложений в BSL с профилями подключений Testpilot и шаблонами заголовков окон.
 
 По умолчанию ответ краткий (`result_mode="summary"`): итог, возвращённое сценарием значение,
 счётчики шагов и сведения об ошибках. `result_mode="full"` возвращает также список шагов.
@@ -14,6 +17,7 @@
 | Формат | Документация |
 | --- | --- |
 | [Тестер](https://github.com/grumagargler/tester) (`tester`) | [Запуск, возможности и ограничения](tester/README.md) · [Справка по BSL-вызовам](tester/BSL.md) |
+| [Vanessa Automation](https://github.com/Pr-Mex/vanessa-automation) (`vanessa`) | [Запуск .feature, предварительная проверка и ограничения](vanessa/README.md) |
 
 ## Включение
 

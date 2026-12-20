@@ -233,6 +233,8 @@ class UI:
             'find': (('Найти', 'Find', 'КонтекстноеМенюНайти', 'ContextMenuFind'), ('ФормаНайти', 'FormFind')),
             'clear': (('ОтменитьПоиск', 'CancelSearch', 'КонтекстноеМенюОтменитьПоиск', 'ContextMenuCancelSearch'),
                       ('ФормаОтменитьПоиск', 'FormCancelSearch')),
+            'refresh': (('Обновить', 'Refresh', 'КонтекстноеМенюОбновить', 'ContextMenuRefresh'),
+                        ('ФормаОбновить', 'FormRefresh')),
             'settings': (('НастроитьСписок', 'НастройкаСписка', 'ListSettings'), ('ФормаНастройкаСписка', 'FormListSettings')),
             'output': (('ВывестиСписок', 'OutputList', 'КонтекстноеМенюВывестиСписок', 'ContextMenuOutputList'),
                        ('ФормаВывестиСписок', 'FormOutputList', 'ВывестиСписок', 'OutputList')),
@@ -246,8 +248,22 @@ class UI:
             while key and self.S._key_class(key) not in ('Table', 'ManagedForm'):
                 key = self.S._collection_parent(key)
             return key if self.S._key_class(key) == 'Table' else None
+        prefixed = [stem + s for s in names] if stem else []
+        if kind == 'refresh':
+            choices = {}
+            external_names = (*prefixed, *generic) if sole else ()
+            for obj in source.objects:
+                if (obj.get('class') != 'Button' or obj.get('type') != 'CommandBarButton'
+                        or obj.get('title') not in ('Обновить', 'Refresh') or not obj.get('handle')
+                        or B.owner(self.S, obj['key']) != source.form['key']):
+                    continue
+                owner = owning_table(obj)
+                if ((owner == self.target['key'] and obj.get('name') in prefixed)
+                        or (owner is None and obj.get('name') in external_names)):
+                    choices[(obj['key'], obj['handle'])] = obj
+            return list(choices.values())
         choices, external = [], []
-        for name in [stem + s for s in names] if stem else []:
+        for name in prefixed:
             item = source.one(name, 'Button', required=False)
             if not item or B.owner(self.S, item['key']) != source.form['key']:
                 continue
@@ -263,12 +279,32 @@ class UI:
                 if item and B.owner(self.S, item['key']) == source.form['key'] and owning_table(item) is None:
                     choices.append(item)
         if not choices:
-            fail('list_output_command_unavailable' if kind == 'output' else 'list_settings_unavailable' if kind == 'settings' else 'search_field_unavailable',
+            codes = {'output': 'list_output_command_unavailable', 'settings': 'list_settings_unavailable'}
+            fail(codes.get(kind, 'search_field_unavailable'),
                  'No unambiguous standard command belongs to the addressed table.')
         return choices
 
     def command(self, kind):
         choices = self.commands(kind)
+        if kind == 'refresh':
+            # Prefer an address inside the table. On a single-table form the
+            # external command is usable only if the choice is unique.
+            for table_bound in (True, False):
+                enabled = []
+                for obj in choices:
+                    if (self.S._table_owner(obj['key']) == self.target['key']) != table_bound:
+                        continue
+                    self.source_guard()
+                    state = self.S._cell_flag(self.c, self.S.G.CURRENT_ENABLE, **P.address(obj))
+                    if type(state) is not bool:
+                        fail('list_refresh_unavailable', 'The refresh command state is unavailable.')
+                    if state:
+                        enabled.append(obj)
+                if len(enabled) > 1:
+                    fail('list_refresh_unavailable', 'Several enabled refresh commands match the list.')
+                if enabled:
+                    return enabled[0]
+            fail('list_refresh_unavailable', 'No enabled refresh command belongs to the addressed list.')
         # No fallback after sending a click. A disabled/unavailable candidate
         # can only be bypassed before mutation, on the same source form.
         for obj in choices:
@@ -276,7 +312,8 @@ class UI:
             enabled = self.S._cell_flag(self.c, self.S.G.CURRENT_ENABLE, **P.address(obj))
             if enabled is True:
                 return obj
-        fail('list_output_command_unavailable' if kind == 'output' else 'list_settings_unavailable' if kind == 'settings' else 'search_command_unavailable',
+        codes = {'output': 'list_output_command_unavailable', 'settings': 'list_settings_unavailable'}
+        fail(codes.get(kind, 'search_command_unavailable'),
              'The standard list command is not enabled.')
 
     def open_dialog(self, parent, operation, names, required=(), *, native=False, wait=3.):

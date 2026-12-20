@@ -471,14 +471,17 @@ def mk_set_file_dialog_result(result, filename=None, filter_index=0):
 # GUID типа-Соответствия для аргумента ПерейтиКСтроке (константа платформы)
 _GOTOROW_MAPTYPE = uuid.UUID('3d48feae-a9c6-4c5a-a099-9eb6477630c6').bytes_le
 
-def mk_row_map(pairs):
+def mk_row_map(pairs, *, compact_empty_text=False):
     """ОписаниеСтроки (Соответствие {колонка: значение}) из ЛЮБОГО числа пар:
     23 95 + type-GUID + число пар (c1..ca / cb / cd / cf) + пары. Пара: <c0 | 20 e0> 4b 53 + колонка(9_)
     + eb 53 + значение (9_ строка либо 8b/8d/8f число). Ставится ВМЕСТО хвостового 55
     в middle метода (e1 cb 55 -> e1 cb <карта>; e0 4b 55 -> e0 4b <карта>)."""
     out = bytearray(b'\x23\x95' + _GOTOROW_MAPTYPE + _enc_collection_count(len(pairs)))
     for i, (col, val) in enumerate(pairs):
-        v = enc_int(val) if isinstance(val, int) else _enc_like(0x90, val)
+        if compact_empty_text and val == '':
+            v = b'\x81'
+        else:
+            v = enc_int(val) if isinstance(val, int) else _enc_like(0x90, val)
         out += (b'\x20\xe0' if i else b'\xc0') + b'\x4b\x53'
         out += _enc_like(0x90, col) + b'\xeb\x53' + v
     return bytes(out)

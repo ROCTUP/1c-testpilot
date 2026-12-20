@@ -1,11 +1,15 @@
 """Native list search with bounded observation of the resulting rows."""
 from collections import Counter
+from contextvars import ContextVar
 import math
 import time
 
 import _field_batches as B
 import _keyboard
+import _row_boundary as Boundary
 import _row_search
+from _table_details import transport_stamp
+import tc1c
 
 
 def require(result):
@@ -47,6 +51,169 @@ def fingerprint(result):
     return count, result['truncated'], Counter(tuple(sorted(row.items())) for row in rows), schema, result.get('column_integrity')
 
 
+_SEARCH_READ = ContextVar('list_search_row_observation', default=None)
+
+
+def _shortages(c):
+    stamp, shortages = getattr(c, '_list_clear_shortages', (None, None))
+    return shortages if stamp == transport_stamp(c) else {}
+
+
+def _address(key, handle):
+    return key, handle.lower() if handle else handle
+
+
+def _forget_shortage(c, key, handle):
+    _shortages(c).pop(_address(key, handle), None)
+
+
+def verify_read_coverage(S, c, key, handle, count, guard):
+    """Public reads respect a shortage already witnessed on this list."""
+    address = _address(key, handle)
+    observation = _SEARCH_READ.get()
+    if observation is not None and observation[0] is c and observation[1] == address:
+        coverage = observation[2]
+        if coverage is not None:
+            coverage.check_connection()
+            coverage.read_count = count
+        return
+    if address not in _shortages(c):
+        return
+    coverage = ClearCoverage(S, c, dict(key=key, handle=handle), {}, allow_refresh=False)
+    coverage.verify(count, guard, stable=False)
+
+
+class ClearCoverage:
+    """Keep the evidence of a selection shortage on the affected live table."""
+    def __init__(self, S, c, target, result, *, allow_refresh=True):
+        self.S, self.c, self.result = S, c, result
+        self.target = {key: target[key] for key in ('key', 'handle')}
+        self.address = _address(**self.target)
+        self.transport = transport_stamp(c)
+        self.shortages = _shortages(c)
+        self.largest_count = 0
+        self.last_count = None
+        self.read_count = None
+        self.stage = None
+        self.allow_refresh = allow_refresh
+
+    def check_connection(self):
+        if transport_stamp(self.c) != self.transport:
+            raise B.Failure('connection_changed', 'The list connection changed during observation.')
+
+    def remember_shortage(self, count):
+        evidence = {'earlier_row_count': self.largest_count, 'stable_row_count': count,
+                    'required_row_count': self.largest_count}
+        self.shortages[self.address] = evidence
+        self.c._list_clear_shortages = (self.transport, self.shortages)
+        return evidence
+
+    def observe_failure(self, exc):
+        # Preserve evidence obtained before an interrupted stabilization.
+        # A transport timeout must not be followed by extra protocol reads.
+        if transport_stamp(self.c) != self.transport:
+            return
+        cause = exc.details.get('cause', {}) if isinstance(exc, B.Failure) else {}
+        if isinstance(exc, B.Failure) and exc.code == 'selection_cleanup_failed':
+            count = self.read_count
+            if count is None:
+                count = cause.get('row_count')
+            if type(count) is int and count >= 0:
+                self.last_count = count
+        if self.last_count is not None and self.last_count < self.largest_count:
+            prior = self.shortages.get(self.address)
+            if prior is None:
+                self.remember_shortage(self.last_count)
+            elif cause.get('code') != 'search_state_changed':
+                prior['required_row_count'] = max(prior['required_row_count'], self.largest_count)
+
+    def criteria(self, nodes):
+        from _list_search_state import observe, sources
+
+        S, c = self.S, self.c
+        key = self.target['key']
+        state = {}
+        for source in sources(S, nodes, B.owner(S, key), key):
+            if source['association'] != 'table':
+                continue
+            observed = observe(S, c, source)
+            value = (Counter(observed['items']) if observed['items'] is not None
+                     else observed['text'])
+            state[(*_address(source['key'], source['handle']), source['role'])] = value
+        return state
+
+    def verify(self, count, guard, *, stable=True):
+        from _list_ui import UI, fail, safe
+
+        self.check_connection()
+        prior = self.shortages.get(self.address)
+        earlier = prior['earlier_row_count'] if prior else self.largest_count
+        required = max(prior['required_row_count'], self.largest_count) if prior else earlier
+        smaller = required and (count is None or count < required)
+        if not prior and not smaller:
+            return False
+        failure = B.Failure('row_coverage_unverified',
+                            'After clearing the search, selection returned fewer rows. Refresh or reopen the list.',
+                            details={'earlier_row_count': earlier,
+                                     'stable_row_count': prior['stable_row_count'] if prior else count})
+        if prior and count != prior['stable_row_count']:
+            failure.details['observed_row_count'] = count
+        if required > earlier:
+            failure.details['required_row_count'] = required
+        try:
+            # Only a new decrease in this operation can trigger a refresh.
+            pending = prior if prior is not None else self.remember_shortage(count)
+            nodes = Boundary.table_nodes(self.S, self.c, self.target)
+            self.check_connection()
+            mode = Boundary.view_mode(self.S, self.c, self.target, nodes) if nodes is not None else None
+            self.check_connection()
+            refreshed = self.result.get('list_refreshed')
+            if refreshed and prior and mode in ('list', 'tree'):
+                prior['changed_view'] = mode
+            if mode in ('list', 'tree') and not refreshed and mode != pending.get('changed_view'):
+                guard()
+                self.check_connection()
+                self.shortages.pop(self.address)
+                self.largest_count = count or 0
+                return False
+            if prior:
+                if 'criteria' in prior and (nodes is None or self.criteria(nodes) != prior['criteria']
+                        or prior['mode'] is not None and mode != prior['mode']
+                        or prior.get('changed_view') is not None and mode == prior['changed_view']):
+                    fail('search_state_changed', 'The list criteria or view could not be confirmed after refreshing.')
+                guard()
+                self.check_connection()
+                if smaller:
+                    prior['required_row_count'] = required
+                    raise failure
+                if stable:
+                    self.shortages.pop(self.address)
+                return False
+            if count is None or not self.allow_refresh or not Boundary.folder_risk(self.S, self.target, mode, nodes):
+                raise failure
+            self.stage = 'refresh_list'
+            ui = UI(self.S, self.c, **self.target)
+            frame = ui.source_frame(activate=False, read_only=True)
+            if self.S._cell_flag(self.c, self.S.G.CURRENT_ENABLE, **self.target) is not True:
+                fail('target_not_interactive', 'The list is not enabled.')
+            pending['mode'] = mode
+            pending['criteria'] = self.criteria(nodes)
+            button = ui.command('refresh')
+            guard()
+            ui.source_guard()
+            self.check_connection()
+            frame.call('click', button)
+            self.check_connection()
+        except (B.Failure, tc1c.OperationError) as exc:
+            if exc is failure or not safe(self.c) or getattr(exc, 'code', None) == 'connection_changed':
+                raise
+            failure.details['cause'] = B.error(exc)
+            raise failure from exc
+        self.result['list_refreshed'] = True
+        self.stage = None
+        return True
+
+
 class Search:
     def __init__(self, S, c, key, handle, text, max_rows, settle_time, columns=None):
         self.S, self.c = S, c
@@ -54,6 +221,7 @@ class Search:
         self.text, self.max_rows, self.settle_time = text, max_rows, settle_time
         self.columns = columns
         self.stage = 'check_target'
+        self.coverage = None
         self.result = dict(ok=False, target=key, text=text, input_attempted=False,
                            rows_stable=False, complete=False, rows=[], row_count=None)
 
@@ -191,7 +359,7 @@ class Search:
             raise B.Failure('search_text_changed', 'The search field does not contain the requested text.',
                             details={'actual_text': actual})
 
-    def run(self):
+    def run(self, titles, text_format):
         self.prepare()
         self.active()
         B.live(self.S, self.c, self.field)
@@ -201,25 +369,20 @@ class Search:
         # Empty text uses the existing Clear action and resets this search string.
         self.call('input_text', self.field, text=self.text, finish=False)
         self.stage = 'wait_for_rows'
-        previous = None
-        while True:
-            self.check_text()
-            rows = self.call('read_rows', self.target, max_rows=self.max_rows, text_format='raw',
-                             **({'columns':self.columns} if self.columns is not None else {}))
-            self.check_text()
-            current = fingerprint(rows)
-            if previous == current:
-                self.check_time()
-                self.result.update({k: rows[k] for k in ('rows', 'row_count', 'returned_rows', 'truncated',
-                                   'selection_cleared', 'cursor_repositioned','column_details',
-                                   'column_groups','column_integrity') if k in rows})
-                self.result.update(ok=True, rows_stable=True, complete=not rows['truncated'],
-                                   scope='selectable_rows', verification='search_text_and_stable_rows',
-                                   settle_time=self.settle_time)
-                return self.result
-            previous = current
-            self.check_time()
-            time.sleep(min(self.settle_time, max(0, self.c._io_deadline - time.monotonic())))
+        address = _address(**self.target)
+        new_scope = (address if self.text and self.text != self.result['text_before']
+                     and address in _shortages(self.c) else None)
+        if not self.text and not self.S._guid_available(self.c, self.S.G.DESELECT_ALL_ROWS):
+            self.coverage = ClearCoverage(self.S, self.c, self.target, self.result)
+        options = dict(max_rows=self.max_rows, settle_time=self.settle_time,
+                       columns=self.columns, text_format=text_format)
+        rows = stable_rows(self.c, options, titles, self.check_text,
+                           lambda **kw: self.call('read_rows', self.target, **kw), coverage=self.coverage,
+                           new_scope=new_scope)
+        if new_scope is not None:
+            _forget_shortage(self.c, **self.target)
+        self.result.update(rows, ok=True, verification='search_text_and_stable_rows', settle_time=self.settle_time)
+        return self.result
 
 
 def run(S, c, key, handle, text, max_rows=500, timeout=180, settle_time=2, columns=None, text_format='plain'):
@@ -241,16 +404,14 @@ def run(S, c, key, handle, text, max_rows=500, timeout=180, settle_time=2, colum
     c._io_deadline = min(saved if saved is not None else float('inf'), time.monotonic() + timeout)
     try:
         titles = _row_search.output_titles(S, c, key, columns)
-        result = search.run()
-        result['rows'] = _row_search.project(result['rows'], columns, text_format,
-            [*titles,*(d.get('column_key') for d in result.get('column_details',[]))])
-        return result
+        return search.run(titles, text_format)
     except _row_search.OutputError as exc:
         return dict(search.result, ok=False, rows=[], code=exc.code, error=str(exc))
     except Exception as exc:
         failure = (dict(code='search_timeout', error='Search observation timed out. Inspect the list before continuing.')
                    if isinstance(exc, TimeoutError) or time.monotonic() >= c._io_deadline else B.error(exc))
-        return dict(search.result, **failure, stage=search.stage)
+        stage = search.coverage.stage if search.coverage and search.coverage.stage else search.stage
+        return dict(search.result, **failure, stage=stage)
     finally:
         c._io_deadline = saved
         S._refs.for_client(c).remember(key, handle)
@@ -265,24 +426,44 @@ _MATCHES = {
 }
 
 
-def stable_rows(c, options, titles, guard, read):
+def stable_rows(c, options, titles, guard, read, *, coverage=None, new_scope=None):
     from _list_ui import check
     previous = None
-    while True:
-        guard()
-        rows = read(max_rows=options.get('max_rows',500),text_format='raw',
-                    **({'columns':options['columns']} if options.get('columns') is not None else {}))
-        guard()
-        stamp = fingerprint(rows)
-        if stamp == previous:
-            out = {k:rows[k] for k in ('rows','row_count','returned_rows','truncated',
-                   'selection_cleared','cursor_repositioned','column_details','column_groups','column_integrity') if k in rows}
-            out['rows'] = _row_search.project(out['rows'],options.get('columns'),options.get('text_format','plain'),
-                [*titles,*(d.get('column_key') for d in out.get('column_details',[]))])
-            return dict(out,rows_stable=True,complete=not rows['truncated'],scope='selectable_rows')
-        previous = stamp
-        check(c)
-        time.sleep(min(options.get('settle_time',2),max(0,c._io_deadline-time.monotonic())))
+    address = coverage.address if coverage is not None else new_scope
+    token = _SEARCH_READ.set((c, address, coverage)) if address is not None else None
+    try:
+        while True:
+            guard()
+            if coverage is not None:
+                coverage.read_count = None
+            rows = read(max_rows=options.get('max_rows',500),text_format='raw',
+                        **({'columns':options['columns']} if options.get('columns') is not None else {}))
+            guard()
+            stamp = fingerprint(rows)
+            count = rows['row_count']
+            if coverage is not None and count is not None:
+                coverage.last_count = count
+                coverage.largest_count = max(coverage.largest_count, count)
+            if stamp == previous:
+                check(c)
+                if coverage is not None and coverage.verify(count, guard):
+                    previous = None
+                    continue
+                out = {k:rows[k] for k in ('rows','row_count','returned_rows','truncated',
+                       'selection_cleared','cursor_repositioned','column_details','column_groups','column_integrity') if k in rows}
+                out['rows'] = _row_search.project(out['rows'],options.get('columns'),options.get('text_format','plain'),
+                    [*titles,*(d.get('column_key') for d in out.get('column_details',[]))])
+                return dict(out,rows_stable=True,complete=not rows['truncated'],scope='selectable_rows')
+            previous = stamp
+            check(c)
+            time.sleep(min(options.get('settle_time',2),max(0,c._io_deadline-time.monotonic())))
+    except Exception as exc:
+        if coverage is not None:
+            coverage.observe_failure(exc)
+        raise
+    finally:
+        if token is not None:
+            _SEARCH_READ.reset(token)
 
 
 def status_caption(field, items):
@@ -363,6 +544,9 @@ def clear_one(scope,key,handle,options):
                input_attempted=False,stage='check_target')
     source = None
     attempted = False
+    address = _address(key, handle)
+    shortages = _shortages(c)
+    prior = None
 
     def sent(client,guid,address,kind):
         nonlocal attempted
@@ -400,10 +584,14 @@ def clear_one(scope,key,handle,options):
                 fail('search_clear_unconfirmed','The view-status items did not change as requested.',status_items=after)
             scope.sleep(min(.1,max(0,observe_until-time.monotonic())))
         out.update(clear_verified=True,removed_item=caption)
+        prior = shortages.pop(address, None)
         if options['return_rows']:
             out['stage'] = 'read_rows'
+            coverage = None
+            if not S._guid_available(c, S.G.DESELECT_ALL_ROWS):
+                coverage = ClearCoverage(S, c, dict(key=key, handle=handle), out, allow_refresh=False)
             rows = stable_rows(c,options,titles,state.guard,
-                               lambda **kw: require(S.tc_read_rows(key,handle,**kw)))
+                               lambda **kw: require(S.tc_read_rows(key,handle,**kw)), coverage=coverage)
             out['stage'] = 'recheck_status'
             after = state.items()
             if Counter(after) != expected:
@@ -411,6 +599,8 @@ def clear_one(scope,key,handle,options):
             out.update(rows)
         out.update(ok=True,status_items=after)
     except Exception as exc:
+        if prior is not None and _shortages(c) is shortages:
+            shortages.setdefault(address, prior)
         if (attempted and source is not None and isinstance(exc,tc1c.OperationError)
                 and scope.refused_pair == (S.G.DELETE_VIEW_STATUS_ITEM,source['key'],source['handle'])
                 and scope.pair is None and out['submitted'] is None):
@@ -437,6 +627,7 @@ def advanced(S, c, key, handle, action, *, choice_probe=False, **options):
     timeout = opts.get('timeout', 180)
     with budget(S, c, timeout):
         frame = None
+        coverage = None
         try:
             parent = ui.source_frame()
             target = ui.target
@@ -481,6 +672,8 @@ def advanced(S, c, key, handle, action, *, choice_probe=False, **options):
                 finally:
                     tc1c.COMMAND_OBSERVERS.reset(token)
 
+            previous_status = (status() if action == 'search_advanced' and not choice_probe
+                               and _address(key, handle) in _shortages(c) else None)
             if action == 'clear_list_search':
                 button = ui.command('clear')
                 submit(button, parent)
@@ -569,17 +762,29 @@ def advanced(S, c, key, handle, action, *, choice_probe=False, **options):
             values = None if choice_probe else status()
             if values is not None:
                 out['status_items'] = values
+            new_scope = None
             if action == 'search_advanced':
                 out['criterion_observed'] = True if values and f"{field}: {out['pattern']}" in values else None
+                if (out['criterion_observed'] and previous_status is not None
+                        and Counter(values) != Counter(previous_status)):
+                    new_scope = _address(key, handle)
             if opts.get('return_rows', True):
-                out.update(stable_rows(c,opts,titles,ui.source_guard,lambda **kw: parent.call('read_rows',target,**kw)),
-                           verification='submitted_and_stable_rows')
+                if action == 'clear_list_search' and not S._guid_available(c, S.G.DESELECT_ALL_ROWS):
+                    coverage = ClearCoverage(S, c, target, out)
+                rows = stable_rows(c,opts,titles,ui.source_guard,lambda **kw: parent.call('read_rows',target,**kw),
+                                   coverage=coverage,new_scope=new_scope)
+                if new_scope is not None and Counter(status() or ()) != Counter(values):
+                    fail('search_state_changed', 'The search criteria changed while reading the resulting rows.')
+                out.update(rows, verification='submitted_and_stable_rows')
             else:
                 out['verification'] = 'submitted'
+            if new_scope is not None:
+                _forget_shortage(c, key, handle)
             out['ok'] = True
             return out
         except Exception as exc:
-            out.update(error(c, exc, 'search_timeout'), stage=ui.stage, ok=False, complete=False)
+            stage = coverage.stage if coverage and coverage.stage else ui.stage
+            out.update(error(c, exc, 'search_timeout'), stage=stage, ok=False, complete=False)
             # Cancel only an owned, untouched input dialog, not an unfinished
             # pattern, or a dialog whose acceptance may already be in flight.
             if frame is not None and not out['input_attempted'] and out['submitted'] is False and safe(c):

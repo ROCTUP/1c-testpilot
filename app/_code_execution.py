@@ -18,6 +18,7 @@ FORM_NAME = 'ВнешняяОбработка.Testpilot.Форма.Helper'
 FORM_NAMES = frozenset({FORM_NAME, 'ExternalDataProcessor.Testpilot.Form.Helper'})
 PICKER_FORM_NAMES = frozenset({'ВнешняяОбработка.Testpilot.Форма.FilePicker', 'ExternalDataProcessor.Testpilot.Form.FilePicker'})
 PROTOCOL = 1
+_STARTUP_MESSAGE_FORMS = frozenset({'MessageBox', 'MessageBox85'})
 DEFAULT_FORBIDDEN = '''Удалить Delete Записать Write
 УстановитьПривилегированныйРежим SetPrivilegedMode
 ПодключитьВнешнююКомпоненту AttachAddIn УстановитьВнешнююКомпоненту InstallAddIn
@@ -358,7 +359,7 @@ def _discover(R, client, transport, *, startup=False, objects=None):
                                              'CommonForm.ПодключениеИнтернетПоддержки'):
                     _checked(R.tc_close_window(key=active['key']))
                     return None, []
-                if form.get('form_name') == 'MessageBox':
+                if form.get('form_name') in _STARTUP_MESSAGE_FORMS:
                     # Read the startup question before trying fields behind its modal window.
                     return None, objects
         forms = [o for o in objects if o.get('form_name') in FORM_NAMES]
@@ -532,7 +533,7 @@ def prepare(R, client, path, deadline):
                             if not any(o.get('class') == 'MainFrame' for o in work):
                                 raise Failure('helper_startup_blocked', 'Could not activate a work window.')
                     return
-                for form in [o for o in objects if o.get('form_name') == 'MessageBox']:
+                for form in [o for o in objects if o.get('form_name') in _STARTUP_MESSAGE_FORMS]:
                     children = [o for o in objects if o.get('key', '').startswith(form['key'] + '.')]
                     message = next((o.get('title', '') for o in children if o.get('name') == 'Message'), '')
                     if _configured_warning(message, path):

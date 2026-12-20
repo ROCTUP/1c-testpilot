@@ -6,6 +6,27 @@ from compatible_scenarios.shared.bsl.language import Failure, Structure, TypeVal
 WINDOWS = ('MainFrame', 'SecondaryFrame', 'HomePage')
 
 
+def maximize(adapter, pattern):
+    from compatible_scenarios.tester.platform_methods import native
+    import _window_geometry
+
+    host = adapter.host
+    if pattern is None or pattern == '':
+        pattern = host.globals['screenshotslocator']
+    if not isinstance(pattern, str):
+        raise Failure('scenario_failed', 'MaximizeWindow expects a window title pattern.')
+    if not pattern:
+        return
+
+    def invoke(runtime):
+        timeout = min(10, host.deadline - time.monotonic())
+        if timeout <= 0:
+            raise Failure('scenario_timeout', 'Scenario deadline expired.')
+        return _window_geometry.request(runtime, host.client, timeout, 'maximize', title_pattern=pattern)
+
+    native(adapter, 'set_window_geometry', dict(operation='maximize', title_pattern=pattern), invoke)
+
+
 def find_window(adapter, caption, timeout=0):
     from compatible_scenarios.tester.ui import UIObject
     pattern = re.compile(re.escape(caption).replace(r'\*', '.*').replace(r'\?', '.'), re.IGNORECASE)

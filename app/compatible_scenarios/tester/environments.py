@@ -132,12 +132,11 @@ def decode(payload, host):
 
 
 def persistent(host, name, identifier, arguments, path):
-    record = host.connections.current or host.connections.root
-    base = getattr(record[1], 'environment_base', None) if record else None
+    base = host.connections.environment_base()
     if not base:
         raise Failure('environment_base_unknown', 'Persistent environments require a client launched by Testpilot; the connected database is unknown.')
     # A String(10) cut can end on a UTF-16 surrogate; keep such IDs representable in SQLite.
-    key = (base, host.repository.application_name, json.dumps(identifier, ensure_ascii=True))
+    key = (base, host.connections.application, json.dumps(identifier, ensure_ascii=True))
     writing = name == 'registerenvironment'
     payload = encode(arguments[1] if len(arguments) > 1 else None, host) if writing else None
     if not writing and not path.exists(): return False if name == 'environmentexists' else None
@@ -214,7 +213,7 @@ def call(host, name, arguments):
     identifier = from_units(units(identifier)[:10]).rstrip().casefold()
     path = getattr(host.repository, 'environments_path', None)
     if path is not None: return persistent(host, name, identifier, arguments, path)
-    key = (host.repository.application_name, identifier)
+    key = (host.connections.application, identifier)
     storage = store(host)
     with storage.lock:
         if name == 'environmentexists': return key in storage.records

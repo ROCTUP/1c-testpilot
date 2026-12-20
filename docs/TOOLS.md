@@ -628,6 +628,14 @@ tc_table(action="search", ref="…", text="")  # Очистить поиск.
 а действие возвращает `search_dialog_required`; используйте `search_advanced`.
 Для удалённого клиента доступен только прямой путь к строке внутри таблицы.
 Чтение снимает выделение; незавершённое редактирование блокирует действие.
+На 1С 8.3 при уменьшении числа строк после очистки поиска Testpilot может один раз
+вызвать однозначно определённую команду «Обновить» иерархического списка
+(`list_refreshed=true`). После обновления проверяются число строк и доступные
+условия поиска, привязанные к таблице. Если полноту подтвердить не удалось,
+очистка возвращает `row_coverage_unverified` с числом строк до и после уменьшения.
+Повторная очистка и обычный `read_rows` учитывают это расхождение, пока в том же
+списке не вернётся достаточное число строк или не подтвердится смена поиска
+либо режима просмотра. Переоткрытие формы даёт новый экземпляр списка.
 После ошибки поиск может остаться изменённым.
 
 **Дополнительные сведения о таблице.** Обычное `read_rows` читает только отображаемые
@@ -719,7 +727,9 @@ tc_table(action="clear_list_search", ref="…", search_field="Код", return_ro
 сравнение определяет штатный редактор (например, даты). Критерии разных полей
 действуют совместно; новое условие того же поля заменяет старое. `clear_list_search`
 снимает поисковые критерии, не настройки списка. `return_rows=False` не читает строки;
-иначе используются `max_rows`, `columns`, `text_format`, `settle_time` как в `search`.
+иначе используются `max_rows`, `columns`, `text_format`, `settle_time` и проверка полноты
+как в `search`. При очистке всех критериев также возможно автоматическое обновление
+иерархического списка на 1С 8.3.
 `submitted=true` подтверждает принятие команды, даже если последующее чтение не удалось.
 Пустая строка статуса не доказывает отсутствие поиска (`criterion_observed`/`clear_verified`
 могут быть `null`).
@@ -864,7 +874,7 @@ tc_table(action="set_list_settings", ref="…", conditional_updates=[{
 | `click_formatted_string_hyperlink` | `ТестируемоеПолеФормы` · НажатьНаГиперссылкуВФорматированнойСтроке (`ClickFormattedStringHyperlink`) | `ТестируемаяДекорацияФормы`, `ТестируемоеПолеФормы` | `ref*, index*` |
 | `click_html_hyperlink` | `ТестируемоеПолеФормы` · НажатьНаГиперссылкуВHTMLДокументе (`ClickHTMLDocumentHyperlink`) | `ТестируемоеПолеФормы` | `ref*, index*, observe_external=False` |
 | `end_edit_current_area` | `ТестируемоеПолеФормы` · ЗакончитьРедактированиеТекущейОбласти (`EndEditCurrentArea`) | `ТестируемоеПолеФормы` | `ref*, cancel=False` |
-| `find_text` | — | `ТестируемоеПолеФормы` | `ref / export_id / source_filename / artifact_id, text*, match='contains', case_sensitive=False, area=None, start_address=None, max_cells=1000, read_mode='native', filename=None, timeout=None, source_filename=None, source_location=None, artifact_id=None, area_name=None, resolve_presentation=False, max_response_bytes=None` |
+| `find_text` | — | `ТестируемоеПолеФормы` | `ref / export_id / source_filename / artifact_id, text*, match='contains', case_sensitive=False, area=None, start_address=None, max_cells=1000, read_mode='native', filename=None, timeout=None, source_location=None, area_name=None, resolve_presentation=False, max_response_bytes=None, section=None, limit=None, offset=None` |
 | `compare_document` | Сверка сохранённого MXL | `ТестируемоеПолеФормы` (живой экспорт) | `baseline_filename*, источник, compare=None, comparison_mode='equals', area=None, area_name=None, cell_mode='stored', resolve_presentation=False, ignore_cells=None, ignore_areas=None, ignore_images=None, numeric_rules=None, image_mode='bytes', image_positions=True, max_differences=20, max_value_chars=500, max_response_bytes=65536, diagnostics_dir=None, timeout=120` |
 | `get_document_areas` | Именованные области MXL | `ТестируемоеПолеФормы` (живой экспорт) | `источник, name=None, limit=100, offset=0, max_response_bytes=65536, diagnostics_dir=None, timeout=120` |
 | `get_document_images` | Изображения MXL | `ТестируемоеПолеФормы` (живой экспорт) | `источник, image_name=None, limit=100, offset=0, max_response_bytes=65536, diagnostics_dir=None, timeout=120` |
@@ -878,7 +888,7 @@ tc_table(action="set_list_settings", ref="…", conditional_updates=[{
 | `get_html` | `ТестируемоеПолеФормы` · ПолучитьHTMLДокумента (`GetDocumentHTML`) | `ТестируемоеПолеФормы` | `ref, presentation, offset, limit, name, expected_sha256` или `cursor` |
 | `included_in_merged_area` | `ТестируемоеПолеФормы` · ВходитВОбъединеннуюОбласть (`IncludedInMergedArea`) | `ТестируемоеПолеФормы` | `ref*, address*` |
 | `input_html` | `ТестируемоеПолеФормы` · ВвестиHTMLДокумента (`InputDocumentHTML`) | `ТестируемоеПолеФормы` | `ref*, html*, attachments=None` |
-| `read_document` | — | `ТестируемоеПолеФормы` | `ref / export_id / source_filename / artifact_id, start_address=None, max_cells=1000, area=None, read_mode='native', filename=None, timeout=None, source_location=None, area_name=None, resolve_presentation=False, max_response_bytes=None, presentation='cells', header_area=None, projection_id=None` |
+| `read_document` | — | `ТестируемоеПолеФормы` | `ref / export_id / source_filename / artifact_id, start_address=None, max_cells=1000, area=None, read_mode='native', filename=None, timeout=None, source_location=None, area_name=None, resolve_presentation=False, max_response_bytes=None, presentation='cells', header_area=None, projection_id=None, section=None, limit=None, offset=None` |
 | `set_area_text` | — | `ТестируемоеПолеФормы` | `ref*, address*, text*` |
 | `set_current_area` | `ТестируемоеПолеФормы` · УстановитьТекущуюОбласть (`SetCurrentArea`) | `ТестируемоеПолеФормы` | `ref*, address*` |
 | `text_within_area_bounds` | `ТестируемоеПолеФормы` · ТекстВПределахГраницОбласти (`TextIsWithinAreaBounds`) | `ТестируемоеПолеФормы` | `ref*, area=None` |
@@ -1211,11 +1221,10 @@ tc_field(action="get_state_presentation", ref=document, structured=True)
   При ожидании отчёта проверяйте также ожидаемые данные или размеры.
 
 
-### Сохранённые MXL: области, изображения и сравнение
+### Сохранённые MXL — свойства, области, изображения и сравнение
 
-Новые действия `get_document_areas`, `get_document_images`, `compare_document`
-и расширенная ветка `read_document/find_text(read_mode="export")` принимают ровно
-один источник:
+`get_document_areas`, `get_document_images`, `compare_document` и
+`read_document`/`find_text` в режиме `read_mode="export"` принимают один источник.
 
 - `ref` поля табличного документа + `filename` — новый абсолютный путь на клиенте
   1С. Выполняется проверенный Save As, меняющий файловую ассоциацию.
@@ -1229,23 +1238,89 @@ tc_field(action="get_state_presentation", ref=document, structured=True)
 export_id, фильтр и offset=next_offset. complete означает достоверность
 каталога, не конец пагинации. area_name — точное имя области вместо area.
 
+Если границы отдельной именованной области нельзя подтвердить, её запись
+помечается `available=false` с причиной. Подтверждённые области можно читать
+по имени в том же документе.
+
+У картинки по ссылке `resource` содержит `kind="common_picture"` и `uuid`
+или `kind="platform_resource"`, `uri` и `selector`. Байты таких картинок
+могут отсутствовать в MXL. В этом случае размещение входит в каталог,
+а `content_status="unavailable"` указывает на отсутствие байтов.
+
+`read_document(read_mode="export", section=...)` читает записи сохранённых свойств.
+
+| `section` | Сведения |
+|---|---|
+| `values` | Сохранённые значения, переводы и параметры ячеек. `state="default"` означает, что в файле записан тип и опущен литерал |
+| `notes` | Примечания с адресами ячеек, переводами, разметкой и сведениями о вложенном рисунке |
+| `drilldowns` | Значения и параметры расшифровок с адресами ячеек |
+| `drawings` | Рисунки с именами, координатами, текстом и оформлением |
+| `layout` | Языки, режим макета, сетка, группы и цвета групп и заголовков |
+| `formatting` | Сохранённые свойства оформления документа, ячеек, строк, колонок и рисунков |
+| `printing` | Параметры, область и разделители печати, повторение строк и колонок, колонтитулы |
+
+Секция возвращает `items`. `find_text` с `section="notes"`, `"drawings"`,
+`"layout"` или `"printing"` ищет по всем сохранённым переводам примечаний,
+надписей, названий групп или колонтитулов. Результат поиска содержит `matches`
+и `matched_languages` у совпадений. В вызовах с секцией используются `limit`
+(по умолчанию 100) и `offset` (0). Следующая страница передаёт возвращённый
+`export_id`, тот же `section` и фильтры, `offset=next_offset`. Для `layout` и
+`printing` читается весь документ. Для других секций можно задать `area` или
+`area_name`. `complete` сообщает, удалось ли прочитать запрошенные свойства.
+При неполноте проверяйте `unavailable`. `next_offset=null` означает конец выдачи.
+Поиск использует полный текст, включая случаи, когда отдельное значение в ответе
+помечено `item_truncated=true`.
+
 ```python
 tc_doc(action="get_document_areas", source_filename="reports/Invoice.mxl", limit=20)
 tc_doc(action="read_document", read_mode="export", export_id=eid, area_name="Итого")
 tc_doc(action="get_document_images", export_id=eid, image_name="*Штрихкод*")
+tc_doc(action="read_document", read_mode="export", export_id=eid, section="notes")
+tc_doc(action="find_text", read_mode="export", export_id=eid, section="notes", text="Подпись")
 tc_doc(action="compare_document", export_id=eid,
        baseline_filename="baselines/Invoice.mxl",
        compare=["cells", "merges", "images"], ignore_cells=["R1C1"],
        numeric_rules=[{"area_name":"Итого", "tolerance":"0.01"}])
 ```
 
-Сравнение по умолчанию проверяет cells, dimensions, merges, areas, images;
-оформление (formatting) добавляется явно. comparison_mode="contains" допускает
-дополнительное содержимое, dimensions не включается по умолчанию.
+Сравнение по умолчанию проверяет `cells`, `dimensions`, `merges`, `areas` и
+`images`. Для `notes`, `drilldowns`, `drawings`, `layout`, `formatting` и `printing`
+укажите нужные значения в `compare`. В `comparison_mode="contains"`
+допускается дополнительное содержимое, а `dimensions` исключается по умолчанию.
 ignore_areas — точные имена, ignore_images=[{"name":"Логотип"}] (либо cell
-или kind:"background"). image_mode="pixels" сравнивает статические растры
-по пикселям, image_positions=False исключает геометрию свободных рисунков.
+или kind:"background"). `image_mode="bytes"` сравнивает доступные байты, `pixels`
+сравнивает пиксели статических растров, `stored` — сохранённые ссылки и параметры
+ресурсов или встроенное содержимое. Если обязательное содержимое недоступно,
+сравнение отражает это в `unavailable`. `image_positions=False` исключает геометрию
+свободных рисунков из сравнения изображений.
 numeric_rules — десятичный допуск строкой с area или area_name, без float.
+
+`notes` и `drilldowns` указывают ячейку с отличием. `drawings` проверяет вид,
+положение и содержимое заголовков рисунков. Для диаграмм доступны сохранённые
+свойства заголовка и размещение. Внутренние данные диаграммы отмечаются как
+недоступные для сверки. `layout` проверяет группы, языки, сетку и свойства
+макета всего документа.
+
+`compare=["printing"]` проверяет сохранённые настройки страницы, область печати,
+повторяемые диапазоны, разделители и колонтитулы всего документа. Область `area`
+или `area_name` применяется к секциям кроме `printing` и `layout`. В различиях печати поле `property`
+называет изменённую настройку. Поля страницы и размеры колонтитулов выражены
+в сотых долях миллиметра. `settings.first_page_number` — сохранённый номер первой
+страницы. Флаг печати и размер отдельного рисунка входят
+в `formatting`. Неизвестный габарит данных представлен `null` по соответствующей
+оси, при этом размеры физической сетки остаются доступны.
+
+```python
+tc_doc(action="compare_document", source_filename="reports/Invoice.mxl",
+       baseline_filename="baselines/Invoice.mxl", compare=["printing"])
+
+tc_doc(action="compare_document", export_id=eid,
+       baseline_filename="baselines/Invoice.mxl", compare=["formatting", "images"],
+       image_mode="stored")
+
+tc_doc(action="compare_document", source_filename="reports/Invoice.mxl",
+       baseline_filename="baselines/Invoice.mxl", compare=["cells", "notes", "layout"])
+```
 
 cell_mode="stored" проверяет сохранённые типы и значения без 1С;
 cell_mode="presentation" — отображаемый текст. Неизвестные отображения
@@ -1253,7 +1328,7 @@ cell_mode="presentation" — отображаемый текст. Неизвес
 байты передаются подключённой вспомогательной обработке. Для менеджерских
 источников в MCP требуется connection_id; Python API использует своё подключение.
 
-Новые страницы различают complete (конец пагинации) и coverage_complete
+Страницы ячеек различают complete (конец пагинации) и coverage_complete
 (достоверность текста). Для продолжения передавайте next_address, export_id
 и ту же область. Длинные строки могут возвращаться как text_preview
 с признаком усечения и хешем. Поиск и сравнение выполняются по полным
@@ -2336,6 +2411,13 @@ tc_find(action="find_objects", cursor="…")  # next_cursor из предыду�
 | --- | --- |
 | `send_keys` | `keys*, ref=None` |
 | `list_shortcuts` | `search=None, category=None, limit=20, offset=0` |
+| `get_clipboard_text` | — |
+| `set_clipboard_text` | `text*` |
+
+`get_clipboard_text` возвращает `text`. `null` означает, что в буфере нет текста.
+`set_clipboard_text` заменяет содержимое, включая запись пустой строки. Максимум — 1 МиБ в UTF-8.
+Оба действия поддерживают локальные Windows и Linux/X11, включая `desktop="isolated"`.
+На Windows рабочие столы внутри одной оконной станции используют общий буфер обмена.
 
 `send_keys` принимает одно сочетание: модификаторы `CTRL`, `SHIFT`, `ALT`, затем
 основную клавишу; после отправки все клавиши отпускаются. Например,
@@ -2389,12 +2471,17 @@ Testpilot, возвращается `keyboard_permission_required`. Удалён
 Даты, ссылки и перечисления передаются в [типизированном JSON-представлении](../onec/Testpilot/README.md#типы-значений).
 
 Отдельный инструмент [`tc_run_compatible_scenario`](compatible_scenarios/README.md)
-запускает поддерживаемые сценарии Тестера. Параметры:
+запускает поддерживаемые сценарии Тестера и Vanessa. Параметры:
 `path`, `framework='tester'`, `parameters`, `roots`, `timeout=1800`,
 `check_only=false`, `application_name=''`, `stop_on_failure=false`,
 `result_mode='summary'` (`full` включает шаги каждого теста),
 `applications` (имя приложения → каталоги библиотек), `metadata_path` (JSON Тестера
 для `Мета` вместо чтения через обработку), `connection_id`.
 `path` принимает файл, каталог сценариев или список файлов в порядке выполнения.
+
+Для Vanessa укажите `framework="vanessa"` и путь к исходному `.feature`. При наличии настроек
+проекта передайте `settings_path` с путём к `VAParams.json`. Через `parameters` можно задать
+именованные глобальные переменные. `check_only=true` проверяет фразы и возвращает причины отказов
+с исходными строками. [Руководство Vanessa](compatible_scenarios/vanessa/README.md)
 Включается настройкой
 `TC1C_COMPATIBLE_SCENARIOS`; Testpilot.epf не требуется.

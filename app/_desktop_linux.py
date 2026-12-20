@@ -193,13 +193,13 @@ class IsolatedProcess:
 
     def call(self, action, request, timeout=10):
         from _screenshots import CaptureError
-        if action not in ('screenshot', 'keyboard', 'external_opens', 'html_desktop', 'window_geometry'):
+        if action not in ('screenshot', 'keyboard', 'clipboard', 'external_opens', 'html_desktop', 'window_geometry'):
             raise OSError('This isolated desktop operation is not supported on Linux.')
         if self.poll() is not None:
             raise CaptureError('screenshot_desktop_unavailable', 'The isolated desktop is no longer running.')
         if action == 'external_opens':
             return self._read_open_events(request, timeout)
-        bounded = (action in ('html_desktop','window_geometry') or
+        bounded = (action in ('clipboard', 'html_desktop', 'window_geometry') or
                    action == 'screenshot' and request.get('html_proof') is not None or
                    action == 'keyboard' and request.get('lease') is not None)
         message = dict(action=action, request=request, timeout=timeout, launch_pid=self.pid, launch_created=self.created)
@@ -451,7 +451,7 @@ def _supervise(channel):
             message = _receive(channel)
             request = message.get('request', {})
             action = message.get('action')
-            if (action not in ('screenshot', 'keyboard', 'html_desktop','window_geometry') or message.get('launch_pid') != client.pid
+            if (action not in ('screenshot', 'keyboard', 'html_desktop','window_geometry', 'clipboard') or message.get('launch_pid') != client.pid
                     or message.get('launch_created') != created):
                 raise ValueError('The request does not belong to this isolated client.')
             try:
@@ -461,6 +461,14 @@ def _supervise(channel):
                     timeout = min(timeout, message['deadline'] - time.monotonic())
                     if timeout <= 0:
                         raise subprocess.TimeoutExpired(action, 0)
+                if action == 'clipboard':
+                    from _clipboard import Failure, linux_operation
+                    try:
+                        answer = linux_operation(request, timeout)
+                    except Failure as exc:
+                        answer = dict(ok=False, code=exc.code, error=str(exc))
+                    _send(channel, answer)
+                    continue
                 if action in ('html_desktop','window_geometry'):
                     helper='_window_geometry.py' if action=='window_geometry' else '_html_desktop.py'
                     result = subprocess.run([sys.executable, str(Path(__file__).with_name(helper))],
@@ -481,6 +489,8 @@ def _supervise(channel):
                     answer = dict(ok=False, code='html_desktop_unavailable', error='The isolated desktop could not be inspected.')
                 elif action == 'keyboard':
                     answer = dict(ok=False, code='keyboard_failed', error='The isolated client shortcut could not be delivered.')
+                elif action == 'clipboard':
+                    answer = dict(ok=False, code='clipboard_unavailable', error='Cannot access the isolated X11 clipboard.')
                 else:
                     answer = dict(ok=False, code='screenshot_failed', error='The isolated client screenshot could not be captured.')
             _send(channel, answer)
@@ -492,6 +502,8 @@ def _supervise(channel):
         return 1
     finally:
         try:
+            from _clipboard import release_linux_owners
+            release_linux_owners()
             if desktop is not None: desktop.close()
         except Exception:
             # A failed X server has already closed this connection. Process/file cleanup

@@ -3,6 +3,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -67,7 +68,7 @@ def pending(client):
                 or data.get('_service_pending') or data.get('_html_file_picker_pending'))
 
 
-def request(runtime, client, timeout, operation=None, width=None, height=None):
+def request(runtime, client, timeout, operation=None, width=None, height=None, *, title_pattern=None):
     read = operation is None
     invalid = argument_error(operation, width, height, timeout, read=read)
     if invalid:
@@ -113,6 +114,8 @@ def request(runtime, client, timeout, operation=None, width=None, height=None):
                            size=[width,height] if operation=='resize' else None,
                            isolated=isolated is not None,deadline=deadline,restore=restore,
                            **lease.request())
+                if title_pattern is not None:
+                    req['title_pattern'] = title_pattern
                 guard()
                 sent = None if not read else False
                 remaining = max(0.001,deadline-time.monotonic())
@@ -182,18 +185,33 @@ def process_check(req):
 
 
 class Native:
+    title_match_flags = 0
+
     def __init__(self, req):
         self.req=req
         self.sent=False
         self.before=None
         self.restore=None
+        pattern = req.get('title_pattern')
+        try:
+            self.pattern = re.compile(pattern, self.title_match_flags) if pattern is not None else None
+        except re.error as exc:
+            raise CaptureError('invalid_window_pattern', f'Invalid window title pattern: {exc}') from exc
 
     def check(self):
         process_check(self.req)
 
+    def check_title(self):
+        if self.pattern is not None:
+            match = self.pattern.search if self.title_match_flags else self.pattern.fullmatch
+            title = self.title()
+            if title is None or not match(title):
+                raise CaptureError('window_title_mismatch', 'The main window title does not match the pattern.')
+
     def send(self, callback):
         self.check()
         self.read(block=True)
+        self.check_title()
         self.check()
         self.sent=True
         callback()
@@ -235,6 +253,7 @@ class Native:
         state=self.before['state']
         if op=='read':
             return self.result(self.before,True)
+        self.check_title()
         if state in ('minimized','fullscreen','partially_maximized'):
             return failure('window_geometry_state_unsupported','Restore the window to a supported visible state first.',operation_sent=False)
         if op=='resize':
@@ -260,6 +279,8 @@ def dispatch(req):
         return worker.run()
     except Exception as exc:
         sent=worker.sent if worker is not None else False
+        if not sent and isinstance(exc,CaptureError) and exc.code=='window_title_mismatch':
+            return dict(ok=True, operation_sent=False, changed=False, verified=False, title_matched=False)
         return failure('window_geometry_unconfirmed' if sent else getattr(exc,'code','window_geometry_unavailable'),
                        str(exc) if isinstance(exc,CaptureError) else 'The native main window could not be inspected.',
                        operation_sent=sent,verified=False,changed=None if sent else False)

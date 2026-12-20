@@ -274,19 +274,21 @@ def scenario_result(payload, mode):
     if mode == 'full' or not isinstance(payload, dict):
         return payload
     out = dict(payload, result_mode='summary')
-    if isinstance(out.get('scenario_artifacts'),dict):
+    if isinstance(out.get('scenario_artifacts'),dict) and out.get('framework') != 'vanessa':
         out['scenario_artifacts']={k:v for k,v in out['scenario_artifacts'].items() if k!='files'}
     steps = out.pop('steps', None)
     if isinstance(steps, list):
         out['step_summary'] = dict(recorded=len(steps),
             succeeded=sum(s.get('ok') is True and not s.get('skipped') for s in steps),
-            failed=sum(s.get('ok') is False and not s.get('skipped') for s in steps),
+            failed=sum(s.get('ok') is False and not s.get('skipped') and not s.get('handled') for s in steps),
             skipped=sum(bool(s.get('skipped')) for s in steps))
+        if handled := sum(bool(s.get('handled')) for s in steps):
+            out['step_summary']['handled'] = handled
         effects = [s['changed'] for s in steps if 'changed' in s]
         if effects:
             out['step_summary']['effects'] = dict(changed=sum(v is True for v in effects),
                 unchanged=sum(v is False for v in effects), unknown=sum(v is None for v in effects))
-        failures = [s for s in steps if s.get('ok') is False and not s.get('skipped')]
+        failures = [s for s in steps if s.get('ok') is False and not s.get('skipped') and not s.get('handled')]
         if failures:
             out['last_failed_step'] = failures[-1]
     if out.get('suite') and isinstance(out.get('tests'), list):

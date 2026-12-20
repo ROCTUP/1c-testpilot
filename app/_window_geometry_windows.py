@@ -43,6 +43,9 @@ class Windows(Native):
     def close(self):
         pass
 
+    def title(self):
+        return gui.GetWindowText(self.hwnd) or None
+
     def read(self,block=False):
         self.check()
         h=self.hwnd

@@ -226,18 +226,19 @@ def bounded_result(result,limit):
                 values=values[:len(values)//2];out[field]=values
                 out[field+'_truncated']=True
     if fits(out):return out
-    if any(field in out for field in ('rows','matches','areas','images','unavailable_cells')):
+    if any(field in out for field in ('rows','matches','areas','images','items','unavailable_cells')):
         # Never advance a saved page past entries dropped by final formatting.
         return dict(ok=False,complete=False,code='response_budget_exceeded',
                     error='The selected page exceeds the response budget. Request a larger max_response_bytes or a smaller page.',
-                    **{k:out[k] for k in ('save_accepted','saved','file_verified','format_verified') if k in out})
+                    **{k:out[k] for k in ('save_accepted','saved','file_verified','format_verified','source_sha256') if k in out})
     # Long diagnostic names/messages are previews; never advertise a
     # shortened path as an actionable filename. Preserve the exact receipt.
     important=('ok','matched','complete','coverage_complete','code','save_accepted','saved','file_verified',
                'format_verified','source_retained','export_id','next_offset','next_address','has_more',
                'total_count','difference_count','observed_difference_count','row_count','element_count',
                'table_count','schema_version','baseline_sha256','actual_sha256','source_sha256','scanned_cells','match_count','nonempty_cells',
-               'diagnostics_artifact_id','diagnostics_complete','verification_reason','file_size','format')
+               'diagnostics_artifact_id','diagnostics_complete','verification_reason','file_size','format',
+               'retry_source_location','suggested_action')
     small={k:out[k] for k in important if k in out}
     small['response_truncated']=True
     if 'error' in out:small['error']=str(out['error'])[:300]

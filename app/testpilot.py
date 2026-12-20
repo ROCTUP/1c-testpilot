@@ -119,6 +119,8 @@ class Client:
 
     def call(self, action, *, check=True, **arguments):
         """Call an existing Testpilot action. check=False returns expected refusals."""
+        if action == 'run_compatible_scenario' and arguments.get('framework') == 'vanessa':
+            return self._vanessa_call(check, arguments)
         if action in R._diagnostic_reads.ACTIONS:
             return self._diagnostic_call(action,check,arguments)
         invalid=R._scenario_uilog.arguments_error(R,action,arguments)
@@ -390,6 +392,43 @@ class Client:
             result=exc.result()
         if check and not result.get('ok'):
             raise ActionError(action,result)
+        return result
+
+    def _vanessa_call(self, check, arguments):
+        from compatible_scenarios.vanessa.runner import deadline_after
+        from compatible_scenarios.errors import Failure
+
+        action = 'run_compatible_scenario'
+        try:
+            end = deadline_after(arguments.get('timeout', 1800))
+            if 'connection_id' in arguments:
+                raise Failure('invalid_connection_id', 'This Client selects its own connection; omit connection_id.')
+            self._validate(action, arguments)
+            generation = self._generation
+            offline = arguments.get('check_only') is True
+            limit = min(self._runtime.pool.wait_timeout, max(0, end - time.monotonic()))
+            if not offline and not self._lock.acquire(timeout=limit):
+                raise Failure('connection_busy', 'The scenario expired in the Client queue.')
+            try:
+                if self._closed:
+                    raise Failure('client_closed', 'Create a new Client after close().')
+                if not offline and self._generation != generation:
+                    raise Failure('connection_changed', 'The original Client connection changed in the queue.')
+                previous = None if offline else self._connected_object()
+                token = R._compatible_deadline.set(end)
+                try:
+                    result = self._runtime.call(action, arguments)
+                finally:
+                    R._compatible_deadline.reset(token)
+                    if not offline and self._connected_object() is not previous:
+                        self._generation += 1
+            finally:
+                if not offline:
+                    self._lock.release()
+        except Failure as exc:
+            result = exc.result
+        if check and result.get('ok') is False:
+            raise ActionError(action, result)
         return result
 
     def _call(self, action, check, arguments):

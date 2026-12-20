@@ -50,9 +50,26 @@ def intervals(values):
 
 def grid_signature(doc,row):
     g=doc.structure.mapping.get(row-1,doc.structure.base)
-    if not hasattr(doc,'styles'):return (g.width,)
-    default=doc.detail['defaults'][0]
-    return g.width,tuple((c,doc.styles[s].get(7,default)) for c,s in g.columns)
+    return _grid_widths(doc,g)
+
+
+def _grid_widths(doc,grid):
+    if not hasattr(doc,'styles'):return (grid.width,)
+    defaults=doc.detail['canonical_defaults']
+    default=defaults.get(7)
+    changes=[]
+    if 7 in defaults and default is None:
+        C.fail('document_bounds_unavailable','The default column width is unavailable.')
+    for col,idx in grid.columns:
+        C.check()
+        style=doc.styles[idx]
+        if 7 not in style:
+            continue
+        if style[7] is None:
+            C.fail('document_bounds_unavailable','A saved column width is unavailable.')
+        if style[7]!=default:
+            changes.append((col,style[7]))
+    return grid.width,default,tuple(changes)
 
 
 def groups(doc):
@@ -99,8 +116,11 @@ def explicit_table(doc,projection,header):
     h=D.rectangle(header);a=projection.bounds
     if (a[0],a[1],a[3])!=(h[0],h[1],h[3]) or h[2]>a[2] or len(projection.segments)!=1:
         C.fail('invalid_area','header_area must start at the top and cover the full width of one rectangular selected area.')
-    if h[2]>doc.height or h[3]>doc.structure.width:
+    low,high=getattr(doc,'data_min',(doc.height,doc.width))[0],getattr(doc,'data_max',(doc.height,doc.width))[0]
+    if h[2]>high or h[3]>doc.structure.width:
         C.fail('invalid_area','The requested header is outside the document data bounds.')
+    if h[2]>low:
+        C.fail('document_bounds_unavailable','The available observations cannot establish the header data bounds.')
     signature=grid_signature(doc,a[0])
     mapped=0
     for r,g in doc.structure.mapping.items():
@@ -109,9 +129,7 @@ def explicit_table(doc,projection,header):
             if grid_signature(doc,r+1)!=signature:
                 C.fail('invalid_area','The selected table crosses different physical column grids.')
     if mapped<a[2]-a[0]+1:
-        g=doc.structure.base
-        base=(g.width,) if not hasattr(doc,'styles') else (
-            g.width,tuple((c,doc.styles[s].get(7,doc.detail['defaults'][0])) for c,s in g.columns))
+        base=_grid_widths(doc,doc.structure.base)
         if base!=signature:
             C.fail('invalid_area','The selected table crosses different physical column grids.')
     return Table(a,h,'explicit')
@@ -214,7 +232,7 @@ class Projection:
                 try:span=self.doc.span(cell)
                 except M.Unsupported:span=None;geometry_ok=False
                 anchor=span[:2] if span else cell
-                rec=self.doc.cells.get(anchor);v=rec['text'] if rec and rec['data'] else None if 'cells' in self.doc.issues else ''
+                rec=self.doc.cells.get(anchor);v=rec['text'] if rec and rec['data'] is not False else None if 'cells' in self.doc.issues else ''
                 if span:header_spans.add(span)
                 shown=self.text(anchor,v,truncated,budget)
                 if shown is None and address(anchor) not in truncated:unknown.append(address(anchor))
@@ -335,7 +353,7 @@ class Projection:
                     if span and span[:2]!=cell:v=None
                     else:
                         rec=doc.cells.get(cell)
-                        v=rec['text'] if rec and rec['data'] else None if 'cells' in doc.issues else ''
+                        v=rec['text'] if rec and rec['data'] is not False else None if 'cells' in doc.issues else ''
                         if v is None:unknown[address(cell)]=dict(address=address(cell),reason='presentation_unavailable')
                         v=self.text(cell,v,truncated,budget)
                     if isinstance(v,str) and TOTAL.match(v.strip()):has_total=True
@@ -363,7 +381,7 @@ class Projection:
                 area=self.tables[0].area
             if anchor in emitted or area is not None and contains(area,anchor):continue
             record=doc.cells.get(anchor)
-            if not record or not record['data']:
+            if not record or record['data'] is False:
                 if not span or anchor==cell:continue
                 value=None if 'cells' in doc.issues else ''
             else:value=record['text']

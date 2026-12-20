@@ -5,7 +5,8 @@
 import re, os, sys, glob, socket, time, base64, subprocess, inspect, typing, functools, threading, json, hashlib
 from contextvars import ContextVar
 from contextlib import nullcontext
-from pydantic import StrictBool, StrictFloat, StrictInt
+from pydantic import ConfigDict, StrictBool, StrictFloat, StrictInt
+from typing_extensions import TypedDict
 import tc1c
 import guids as G
 import _response
@@ -118,12 +119,15 @@ _log_auto_start = LOGGING and _call_logging.enabled('TC1C_LOG_AUTO_START', 'fals
 # A direct Python session owns its pool and snapshots. Context-local routing also
 # allows it to coexist with MCP and other Python sessions in the same process.
 _execution = ContextVar('testpilot_execution', default=None)
+_compatible_origin = ContextVar('compatible_scenario_connection', default=None)
+_compatible_deadline = ContextVar('compatible_scenario_deadline', default=None)
+_compatible_raw = ContextVar('compatible_scenario_raw', default=False)
 _native_window_fallback = ContextVar('testpilot_native_window_fallback', default=True)
 _format_result = None
 
 
 def _address_mode():
-    return 'off' if _execution.get() is not None else _response.REF_MODE
+    return 'off' if _execution.get() is not None or _compatible_raw.get() else _response.REF_MODE
 
 
 def _connection_pool():
@@ -152,7 +156,7 @@ def _journal_store():
 
 
 def _deliver(result, *, addrs=False):
-    if _execution.get() is not None or _format_result is None:
+    if _execution.get() is not None or _format_result is None or _compatible_raw.get():
         return result
     return _format_result(result, addrs=addrs)
 
@@ -232,7 +236,8 @@ class Runtime:
         if invalid is not None:
             return invalid
         group = _ACTION_GROUP[action]
-        offline_check = action == 'run_compatible_scenario' and arguments.get('check_only') is True
+        offline_check = action == 'run_compatible_scenario' and (
+            arguments.get('check_only') is True or arguments.get('framework') == 'vanessa')
         point_receipt = action == 'click_html_point' and arguments.get('request_id') is not None
         if (action not in ('connect', 'launch_client', 'list_connections', 'list_profiles', 'list_shortcuts', 'wait_client_ready', 'get_artifact_link')
                 and not offline_check and not point_receipt and not self.pool.entries):
@@ -1529,7 +1534,7 @@ def tc_connect(port: int, host: str = '127.0.0.1', version: str = None) -> str:
     retired = (_html_context_snapshots.retired_sessions(old,_snapshot_storage().limit)
                if old is not None and (getattr(old,'host',None),getattr(old,'port',None))==(host,port) else ())
     c = tc1c.TestClient(host, port)
-    c._io_deadline = _state.get('_launch_deadline')
+    c._io_deadline = _state.get('_launch_deadline') or _html_dom.DEADLINE.get()
     if version:
         c.platform_version = version
     c._scenario_version_source = (_state.get('_launch_version_source','declared')
@@ -2216,25 +2221,46 @@ def tc_execute_code(code: str, context: typing.Literal['client', 'server'],
                                    check_permissions=_execution.get() is None)
 
 
+class TesterApplicationBinding(TypedDict, total=False):
+    __pydantic_config__ = ConfigDict(extra='forbid')
+
+    profile: str
+    window_title_pattern: str
+
+
 @_action('tc_run_compatible_scenario')
-def tc_run_compatible_scenario(path: str | list[str], framework: typing.Literal['tester'] = 'tester', parameters: dict | list | str | int | float | bool = None,
+def tc_run_compatible_scenario(path: str | list[str], framework: typing.Literal['tester', 'vanessa'] = 'tester', parameters: dict | list | str | int | float | bool = None,
                                roots: list[str] = None, timeout: float = 1800,
                                check_only: bool = False, application_name: str = '', stop_on_failure: bool = False,
                                applications: dict[str, list[str]] = None, metadata_path: str = None,
                                environments_path: str = None,
-                               result_mode: typing.Literal['summary', 'full'] = 'summary') -> dict:
+                               result_mode: typing.Literal['summary', 'full'] = 'summary', settings_path: str = None,
+                               application_bindings: dict[str, TesterApplicationBinding] = None) -> dict:
     """Run a compatible scenario from a manager file, directory or ordered file list. check_only validates
-    without execution. framework selects format and parameters supplies inputs.
+    without execution. framework="tester" runs Tester BSL; framework="vanessa" runs Vanessa .feature files.
 
     Details:
     timeout limits execution in seconds; stop_on_failure stops a suite at its first failure. roots lists
-    scenario/library directories; applications maps app names to them. application_name identifies the tested
-    app. metadata_path supplies metadata; environments_path persists test data. Returns summary/values and
-    file/line on failure. result_mode=full adds steps. Logs retain full details."""
+    scenario/library directories. Vanessa accepts settings_path to VAParams.json and named parameters for
+    global variables. check_only reports unknown or unsupported phrases. Set application_name or connection_id
+    to select the initial 1C client when needed. Tester accepts applications, metadata_path and environments_path.
+    application_bindings maps Tester application names to a connection profile and an optional window_title_pattern.
+    Returns the source location on failure. result_mode=full adds steps."""
     import compatible_scenarios
+    options = {}
+    if framework == 'vanessa':
+        if application_bindings is not None:
+            return dict(ok=False, code='invalid_arguments', error='application_bindings requires framework="tester".')
+        options.update(settings_path=settings_path, connection_id=_compatible_origin.get(),
+                       deadline=_compatible_deadline.get())
+    elif settings_path is not None:
+        return dict(ok=False, code='invalid_arguments', error='settings_path requires framework="vanessa".')
+    else:
+        options['application_bindings'] = application_bindings
     return compatible_scenarios.run(sys.modules[__name__], path=path, framework=framework,
         parameters=parameters, roots=roots, timeout=timeout, check_only=check_only, application_name=application_name,
-        stop_on_failure=stop_on_failure, applications=applications, metadata_path=metadata_path, environments_path=environments_path)
+        stop_on_failure=stop_on_failure, applications=applications, metadata_path=metadata_path,
+        environments_path=environments_path, **options)
 
 
 @_action('tc_execute_query')
@@ -2444,6 +2470,8 @@ def tc_get_active_window() -> dict:
     w = _window(c, inspect_file_dialog=True)
     if w.get('code') == 'client_busy':
         return w
+    if _compatible_raw.get():
+        w['_window_caption'] = w.get('title')
     # заголовок берём у дочерней формы: в ответе самого окна его либо нет, либо он неотличим от
     # имени класса. Иначе за ним пришлось бы ходить отдельным обходом на каждое опознание окна.
     # Имя формы приходит тем же чтением, поэтому достаётся даром — но только в этой ветке
@@ -3950,7 +3978,8 @@ def tc_read_rows(key: str, handle: str, max_rows: int = 500,
 
     Details:
     Sequential reads may stop before start_row with row_coverage_unverified. row_count describes the whole
-    selection (null if incomplete); truncated also covers unknown coverage. Column keys disambiguate
+    selection (null if incomplete); truncated also covers unknown coverage. An unresolved row shortage from
+    clearing search can also return row_coverage_unverified. Column keys disambiguate
     duplicate titles where possible. Each requested detail has a details_status completeness flag;
     unavailable properties may be unknown. Supports column/group catalogues and visible hierarchy without
     opening tree branches. max_rows=0 can still return metadata. Without details, unique titles use ordinary
@@ -4134,7 +4163,9 @@ def tc_read_rows(key: str, handle: str, max_rows: int = 500,
             or ('hierarchy' in requested and view_mode == 'tree')
             or ('row_data' in requested and probe is not None)))
         rows = reader.read(selection_state, max_rows=max_rows or None)
-        result.update(row_count=len(rows) if reader.complete else None)
+        row_count = len(rows) if reader.complete else None
+        _list_search.verify_read_coverage(runtime, c, key, handle, row_count, reader.guard)
+        result['row_count'] = row_count
         observed = rows[start:end]
         if catalog is not None:
             catalog.verify(visibility=True)
@@ -4297,7 +4328,9 @@ def tc_search(key: str, handle: str, text: str, max_rows: int = 500,
     reads. max_rows=1..10000; truncated means more rows. 0<settle_time<timeout<=3600, with timeout covering
     the operation. columns uses titles, text_format=raw retains search highlighting. Refuses unfinished row
     edits. On a local client an external search control can require Ctrl+F. If it opens native Find, the
-    action cancels its own dialog. include_protocol_stats adds requests, bytes_received and elapsed_ms."""
+    action cancels its own dialog. If row counts drop while clearing on an older client, a hierarchical list
+    may be refreshed once using its identifiable Refresh command. An unresolved shortage returns
+    row_coverage_unverified. include_protocol_stats adds requests, bytes_received and elapsed_ms."""
     c = _need()
     return _list_search.run(sys.modules[__name__], c, key, handle, text, max_rows, timeout, settle_time,
                             columns, text_format)
@@ -4354,7 +4387,8 @@ def tc_clear_list_search(key: str, handle: str, return_rows: bool = True, max_ro
     Details:
     Clearing all native search works since 8.3.12. An empty view-status line can still accompany criteria.
     The caption alone does not identify a status item’s origin. clear_verified describes the observed
-    removal, even after a later row read fails."""
+    removal, even after a later row read fails. When clearing all criteria, an older client may refresh
+    a hierarchical list once after a detected decrease. Unverified coverage returns row_coverage_unverified."""
     c, err = _need_ver('8.3.12')
     if err: return err
     options = dict(return_rows=return_rows,max_rows=max_rows,timeout=timeout,settle_time=settle_time,
@@ -4806,9 +4840,12 @@ def tc_switch_row_delete_mark(key: str, handle: str, confirm: bool = True) -> di
     for kind in ('action', 'commit'):
         ok = c.send_cmd(G.SWITCH_ROW_DELETE_MARK, key, kind=kind, middle=b'', handle=handle)['ok'] and ok
     # ответить на «Пометить на удаление?»; при confirm=None вопрос остаётся, как у copy_row и delete_rows
-    answered = _answer_confirm_dialog(c, confirm, max_wait=5.0)[0] if confirm is not None else None
+    answered, question = _answer_confirm_dialog(c, confirm, max_wait=5.0) if confirm is not None else (None, None)
     _state['window_key'] = None          # диалог мог остаться открытым — окно не то, что было
-    return {'ok': ok, 'target': key, 'confirmed': confirm, 'dialog_answered': answered}
+    result = {'ok': ok, 'target': key, 'confirmed': confirm, 'dialog_answered': answered}
+    if _compatible_raw.get() and question:
+        result['question'] = question
+    return result
 
 @_action('tc_table')
 def tc_end_edit_row(key: str, handle: str, cancel: bool = False) -> dict:
@@ -5238,6 +5275,26 @@ def tc_get_command_interface(key: str = None, all_sections: bool = False,
     disconnect, for up to 20 windows."""
     return _command_interface.get(sys.modules[__name__], _need(), key, all_sections,
                                   section, search, limit, offset, refresh, timeout)
+
+@_action('tc_keyboard')
+def tc_get_clipboard_text() -> dict:
+    """Read Unicode text from the local client's Windows session or Linux X11 clipboard.
+    Returns text=null when the clipboard has no text. Isolated desktops are supported.
+    On Windows, desktops in the same window station share the clipboard."""
+    import _clipboard
+    return _clipboard.action(_need())
+
+
+@_action('tc_keyboard')
+def tc_set_clipboard_text(text: str) -> dict:
+    """Replace text on the local Windows or Linux X11 clipboard, including the empty string.
+    Accepts up to 1 MiB UTF-8. Isolated desktops are supported. On Windows, desktops
+    in the same window station share the clipboard."""
+    import _clipboard
+    if not isinstance(text, str):
+        return dict(ok=False, code='invalid_clipboard_text', error='Provide text to write to the clipboard.')
+    return _clipboard.action(_need(), text=text)
+
 
 @_action('tc_keyboard')
 def tc_list_shortcuts(search: str = None, category: str = None, limit: int = 20, offset: int = 0) -> dict:
@@ -9466,12 +9523,13 @@ def tc_read_document(key: str = None, handle: str = None, start_address: str = N
                      artifact_id: str = None, area_name: str = None, resolve_presentation: StrictBool = False,
                      max_response_bytes: StrictInt = None,
                      presentation: typing.Literal['cells','table'] = 'cells', header_area: str = None,
-                     projection_id: str = None) -> dict:
+                     projection_id: str = None, section: typing.Literal[_reference_state.Details.SECTIONS] = None,
+                     limit: StrictInt = None, offset: StrictInt = None) -> dict:
     """Pass a spreadsheet field address for native reading of cells, text and spans. Use area=R2C3:R8C5 on 8.3.25+. presentation="table" structures
     report rows/headers. For a new export use read_mode=export, field address and an absolute client .mxl
     filename (Save As changes the document filename). Continue that export with read_mode=export,
     export_id and start_address=next_address, omitting field address and filename. For an existing MXL,
-    use read_mode=export with source_filename or artifact_id.
+    use read_mode=export with source_filename or artifact_id. Choose section to read saved MXL properties.
 
     Details:
     Native mode is passive. max_cells=1..10000 limits scanned positions. timeout is for export mode and
@@ -9486,7 +9544,10 @@ def tc_read_document(key: str = None, handle: str = None, start_address: str = N
     preserves other text. source_row and columns.column give original RnCm positions. header_area specifies
     the full-width top. Native automatic header analysis needs the whole area within max_cells; specify a
     header or export larger reports. Reuse projection_id on subsequent pages. Whole-row
-    page_coverage_complete is for that page only. Native pages can change. Generate reports separately."""
+    page_coverage_complete is for that page only. Native pages can change. Generate reports separately.
+    For saved properties use read_mode=export with section=values/notes/drilldowns/drawings/layout/formatting/printing.
+    Read items and continue with the same section, export_id and offset=next_offset. limit defaults to 100.
+    layout and printing are whole-document sections. complete reports whether the selected properties could be read."""
     if _reference_state.extended('read_document', locals()):
         return _reference_state.direct(sys.modules[__name__], 'read_document', locals())
     invalid = _document_exports.arguments_error('read_document', dict(key=key, handle=handle,
@@ -9643,7 +9704,8 @@ def tc_find_text(key: str = None, handle: str = None, text: str = None, match: t
                  filename: str = None, export_id: str = None, timeout: StrictFloat | StrictInt = None,
                  source_filename: str = None, source_location: typing.Literal['manager','client'] = None,
                  artifact_id: str = None, area_name: str = None, resolve_presentation: StrictBool = False,
-                 max_response_bytes: StrictInt = None) -> dict:
+                 max_response_bytes: StrictInt = None, section: typing.Literal[_reference_state.Details.TEXT_SECTIONS] = None,
+                 limit: StrictInt = None, offset: StrictInt = None) -> dict:
     """Find literal text and cell addresses in a spreadsheet. Native mode needs its field address. Use match=contains/exact, optionally area.
     For incomplete results, continue with start_address=next_address and the same search. Use read_mode=export
     for existing MXL files, an export_id or a new export, as in read_document.
@@ -9655,7 +9717,8 @@ def tc_find_text(key: str = None, handle: str = None, text: str = None, match: t
     an absolute .mxl file; reuse export_id for later reads. If read_mode=native comes with fallback_reason,
     continue on the live field. timeout is for export mode. Existing MXL sources, area_name,
     resolve_presentation and max_response_bytes work as in read_document. Output limits apply after matching
-    full values."""
+    full values. With read_mode=export, section=notes/drawings/layout/printing searches saved translations of
+    notes, captions, group names or headers/footers. Continue with the same search, export_id and offset=next_offset."""
     if _reference_state.extended('find_text', locals()):
         return _reference_state.direct(sys.modules[__name__], 'find_text', locals())
     if not isinstance(text, str) or not text or match not in ('contains', 'exact') or type(case_sensitive) is not bool:
@@ -9971,7 +10034,7 @@ _GROUP_DOC = {
     'tc_session':  'Connect to, launch or stop the 1C test client.',
     'tc_scenario': 'Record and replay UI scenarios.',
     'tc_app':      'Application-level state: active window, child objects, errors, dialogs, limits.',
-    'tc_keyboard': 'Send a keyboard chord to the local 1C client or browse standard shortcuts offline.',
+    'tc_keyboard': 'Send keys, read or write the local client clipboard, or browse standard shortcuts offline.',
 }
 @_action('tc_field')
 def tc_check_fields(checks: _checks.ChecksAddress, key: str = None, handle: str = None,
@@ -10209,7 +10272,7 @@ def tc_compare_document(baseline_filename: str, key: str = None, handle: str = N
                         area: str = None, area_name: str = None,
                         cell_mode: typing.Literal['stored','presentation'] = 'stored', resolve_presentation: StrictBool = False,
                         ignore_cells: list[str] = None, ignore_areas: list[str] = None, ignore_images: list[dict] = None,
-                        numeric_rules: list[dict] = None, image_mode: typing.Literal['bytes','pixels'] = 'bytes',
+                        numeric_rules: list[dict] = None, image_mode: typing.Literal['bytes','pixels','stored'] = 'bytes',
                         image_positions: StrictBool = True, max_differences: StrictInt = 20,
                         max_value_chars: StrictInt = 500, max_response_bytes: StrictInt = 65536,
                         diagnostics_dir: str = None, timeout: StrictFloat | StrictInt = 120) -> dict:
@@ -10217,8 +10280,12 @@ def tc_compare_document(baseline_filename: str, key: str = None, handle: str = N
     sections/area, ignored cells/areas/images or numeric tolerances. matched=null means evidence unavailable.
 
     Details:
-    Default sections are cells, dimensions, merges, areas and images. Request formatting explicitly. contains
-    permits extra content and omits dimensions by default. area or area_name restricts comparison.
+    Default sections are cells, dimensions, merges, areas and images. Opt in to notes, drilldowns, drawings,
+    layout, formatting or printing. Notes and drilldown differences include their cell address.
+    contains permits extra content and omits dimensions by default. area or area_name restricts cell-based sections.
+    compare=["printing"] checks the whole document's saved page settings, print area, breaks and headers/footers.
+    layout compares saved groups, template settings, grid declarations and group/header colors for the whole document.
+    image_mode=stored compares saved image references or embedded resources. bytes and pixels require actual content.
     ignore_images=[{name:"Logo"}] can also select by cell or kind:background.
     numeric_rules=[{area:"R1C1",tolerance:"0.01"}], or use area_name and optional decimal_separator. Stored
     values compare without 1C; presentation with resolve_presentation requires an explicitly selected helper."""
@@ -10601,6 +10668,8 @@ def _dispatch_connected_action(acts, group, kw, connection_id=None):
                     if action in ('select_html_file', 'get_html_screenshot', 'click_html_point') else dict(kw))
             if action == 'launch_client':
                 args = (_launch_config.REDACTOR.get() or _launch_config.Redactor(args)).arguments(args)
+            if action == 'set_clipboard_text' and 'text' in args:
+                args['text'] = '[clipboard text]'
             invocation = _ui_operations.BOUND.get()
             if invocation is not None:
                 args['step_index'] = invocation.index
@@ -10720,7 +10789,8 @@ def _dispatch_connected_action(acts, group, kw, connection_id=None):
                     can_capture=False
                     call['capture_skipped']='screenshot_request_refused'
                 if (action not in _form_observation.OFFLINE and not _document_exports.historical(action, kw)
-                        and action not in ('run_scenario', 'run_compatible_scenario', 'get_html_screenshot', 'select_html_file')
+                        and action not in ('run_scenario', 'run_compatible_scenario', 'get_html_screenshot', 'select_html_file',
+                                           'get_clipboard_text', 'set_clipboard_text')
                         and not (isinstance(result, dict) and (result.get('status_code') == 15 or
                                  isinstance(result.get('dialog'), dict) and result['dialog'].get('kind') == 'file_dialog'))
                         and not released and not picker_waiting and not expanded_history and can_capture
@@ -10807,6 +10877,8 @@ def _dispatch_connected_action_impl(acts, group, kw, connection_id=None):
         return _deliver(result)
     if name in _checks.ACTIONS:
         return _checks.connected(sys.modules[__name__], name, kw, connection_id)
+    leave_delete_question = (_compatible_raw.get() and name == 'switch_row_delete_mark'
+                             and 'confirm' in kw and kw['confirm'] is None)
     kw = {k: v for k, v in kw.items() if v is not None}
     navigation = _row_navigation.CURRENT.get() if _row_navigation.multi(name, kw) else None
     argument_error = (_batches.property_error(kw.get('properties')) if name == 'read_fields' else None) or _action_argument_error(fn, kw)
@@ -10842,6 +10914,9 @@ def _dispatch_connected_action_impl(acts, group, kw, connection_id=None):
             argument_error['connection_id'] = connection_id
         _call_logging.observe(argument_error)
         return _deliver(argument_error)
+    if leave_delete_question:
+        # A compatible step can leave the question for the next step to answer.
+        kw['confirm'] = None
     scenario = name in ('run_scenario', 'run_compatible_scenario')
     result_mode = kw.get('result_mode', 'summary')
     if scenario and result_mode not in ('summary', 'full'):
@@ -11012,7 +11087,10 @@ def _dispatch_connected_action_impl(acts, group, kw, connection_id=None):
     res = _profiles.redact(res)
     snapshot_delivery = _snapshot_delivery.CURRENT.get()
     pending_snapshot = snapshot_delivery is not None and snapshot_delivery.has_work
-    _call_logging.observe({**res, 'snapshot_delivery': 'pending'} if pending_snapshot and isinstance(res, dict) else res)
+    if name == 'get_clipboard_text' and isinstance(res, dict) and isinstance(res.get('text'), str):
+        _call_logging.observe(dict(res, text='[clipboard text]'))
+    else:
+        _call_logging.observe({**res, 'snapshot_delivery': 'pending'} if pending_snapshot and isinstance(res, dict) else res)
     if local_diagnostic:
         return res if name == 'wait_client_ready' else _deliver(res)
     if scenario:
@@ -11194,8 +11272,18 @@ def _dispatch_action(acts, group, kw):
             argument_error = _action_argument_error(acts[name], arguments)
             if argument_error:
                 return _deliver(argument_error)
-        if name == 'run_compatible_scenario' and kw.get('check_only') is True and connection_id is None:
-            return _dispatch_connected_action_impl(acts, group, kw)
+        if name == 'run_compatible_scenario':
+            if kw.get('framework') == 'vanessa':
+                invalid = _action_argument_error(acts[name], {k: v for k, v in kw.items() if v is not None})
+                if invalid:
+                    return _deliver(invalid)
+                origin = _compatible_origin.set(connection_id)
+                try:
+                    return _dispatch_connected_action_impl(acts, group, kw)
+                finally:
+                    _compatible_origin.reset(origin)
+            if kw.get('check_only') is True and connection_id is None:
+                return _dispatch_connected_action_impl(acts, group, kw)
         if name in ('list_connections', 'list_profiles', 'list_shortcuts'):
             if connection_id is not None:
                 raise _connections.ConnectionError('invalid_connection_id', f'{name} does not select a connection; omit connection_id.')

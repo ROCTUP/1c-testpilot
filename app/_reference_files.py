@@ -155,7 +155,11 @@ def _copy_open(S,stream,stamp,verify,name,origin,deadline):
 
 
 def manager_copy(S,filename,deadline):
-    target=manager_target(S,filename)
+    return copy_manager_target(S,manager_target(S,filename),deadline)
+
+
+def copy_manager_target(S,target,deadline):
+    """Copy a regular file whose root was selected by the calling test workflow."""
     with A.DirectoryLease(target,create=False) as lease:
         before=A.regular(target.path);stamp=A.stamp(before)
         flags=os.O_RDONLY|getattr(os,'O_BINARY',0)|getattr(os,'O_NOFOLLOW',0)|getattr(os,'O_NONBLOCK',0)
