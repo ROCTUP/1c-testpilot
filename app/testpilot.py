@@ -69,6 +69,8 @@ class Client:
     attaches to an existing client; launch_client() starts an owned process.
     launch_client(code_epf='.../Testpilot.epf') prepares code, queries, metadata and custom BSL functions.
     The path can come from the profile or TC1C_CODE_EPF; code_epf='' skips the processing.
+    launch_client(code_processor='Обработка.ЮТТестПилот') uses the Helper form embedded in the extension;
+    code_processor is mutually exclusive with code_epf.
     close() stops owned processes and only disconnects from externally started ones.
     All actions are also available as call('action', **parameters), returning Python
     dictionaries (or Screenshot for get_screenshot). Failed actions raise ActionError.
@@ -607,7 +609,7 @@ class Client:
         for name, value in arguments.items():
             if name == 'profile' and action in ('connect', 'launch_client'):
                 annotation = str
-            elif name == 'code_epf' and action == 'launch_client':
+            elif name in ('code_epf', 'code_processor') and action == 'launch_client':
                 annotation = str
             elif name in params:
                 annotation = params[name].annotation

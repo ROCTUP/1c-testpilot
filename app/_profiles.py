@@ -11,7 +11,7 @@ import _launch_config
 PASSWORD = ContextVar('testpilot_profile_password', default=None)
 MAX_BYTES = 1024 * 1024
 LAUNCH = {'base', 'port', 'server', 'user', 'password', 'password_env', 'version',
-          'exe', 'extra_args', 'wait', 'connect', 'desktop', 'code_epf', 'html_console_history', 'external_open_mode',
+          'exe', 'extra_args', 'wait', 'connect', 'desktop', 'code_epf', 'code_processor', 'html_console_history', 'external_open_mode',
           'noninteractive_startup', 'screen_resolution', 'client_files_dir'}
 CONNECT = {'host', 'port', 'version', 'client_files_dir'}
 
@@ -42,6 +42,22 @@ class Loader(yaml.SafeLoader):
 
 def invalid(name, message):
     raise ProfileError('invalid_profile', f'Profile {name!r}: {message}')
+
+
+def _check_code_source(config, name=None):
+    if config.get('code_epf') and config.get('code_processor'):
+        message = 'use either code_epf or code_processor, not both.'
+        if name is None:
+            raise ProfileError('conflicting_code_source', message)
+        invalid(name, message)
+    if config.get('code_processor'):
+        try:
+            from _code_execution import processor_form_names
+            processor_form_names(config['code_processor'])
+        except ValueError as exc:
+            if name is None:
+                raise ProfileError('invalid_code_processor', str(exc)) from None
+            invalid(name, str(exc))
 
 
 def validate(name, config):
@@ -93,6 +109,7 @@ def validate(name, config):
             invalid(name,'client_files_dir cannot contain traversal components.')
     if config.get('external_open_mode', 'forward') not in ('forward', 'record', 'open', 'auto'):
         invalid(name, 'external_open_mode must be forward, record, open or auto.')
+    _check_code_source(config, name)
     if action == 'launch_client':
         try:
             _launch_config.validate_launch(config['base'], config.get('server', False), config.get('extra_args'))
@@ -160,6 +177,7 @@ def resolve(action, arguments):
     explicit = {k: v for k, v in arguments.items() if v is not None}
     name = explicit.pop('profile', None)
     if name is None:
+        _check_code_source(explicit)
         return explicit, None
     if not isinstance(name, str) or not name.strip():
         raise ProfileError('invalid_profile', 'profile must be a nonempty name from list_profiles.')
@@ -179,13 +197,14 @@ def resolve(action, arguments):
             raise ProfileError('profile_password_unavailable', f'Environment variable {variable!r} is not set.')
         merged['password'] = os.environ[variable]
     merged.update(explicit)
+    _check_code_source(merged, name)
     # File access is a trusted property of the profile, not of whatever
     # different endpoint happens to be chosen via an explicit override.
     if 'client_files_dir' in merged:
         defaults={'host':'127.0.0.1','server':False,'desktop':'default','connect':True,
                   'extra_args':[],'noninteractive_startup':False}
         identity={'host','port','base','server','user','password','exe','extra_args','desktop',
-                  'version','code_epf','connect','noninteractive_startup'}
+                  'version','code_epf','code_processor','connect','noninteractive_startup'}
         if any(k in identity and v!=config.get(k,defaults.get(k)) for k,v in explicit.items()):
             merged.pop('client_files_dir',None)
     if action == 'launch_client':

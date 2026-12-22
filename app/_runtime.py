@@ -1623,6 +1623,18 @@ def tc_connect(port: int, host: str = '127.0.0.1', version: str = None) -> str:
             except (OSError, RuntimeError) as exc:
                 return _finish_client_launch(dict(ok=False, code='helper_startup_failed', stage='helper',
                     error=_startup_diagnostics.safe_error(exc)), include_diagnostics=peer == 'matched')
+    elif _state.get('_code_launch_processor'):
+        if not _state.get('_launch_deadline'):
+            try:
+                _code_execution.prepare_processor(sys.modules[__name__], c, _state['_code_launch_processor'], time.monotonic() + 120)
+                prepared = True
+            except _code_execution.Failure as exc:
+                return _finish_client_launch(dict(exc.result, stage='helper'),
+                                             include_diagnostics=peer == 'matched')
+            except (OSError, RuntimeError) as exc:
+                return _finish_client_launch(dict(ok=False, code='helper_startup_failed', stage='helper',
+                    error='The embedded TestPilot helper startup failed (marker /CTestPilot): ' + _startup_diagnostics.safe_error(exc)),
+                    include_diagnostics=peer == 'matched')
     elif _execution.get() is None:
         # A helper opened by the application or /Execute can already be present at attach.
         c._io_deadline = _state.get('_launch_deadline')
@@ -1698,6 +1710,20 @@ def _redacted_launch(fn):
     return wrapped
 
 
+def _build_launch_args(exe, spec, port, user, password, extra_args, noninteractive_startup, helper_path=None):
+    args = [exe, 'ENTERPRISE', spec.argument, '/TESTCLIENT', '-TPort' + str(port), '/DisableStartupMessages']
+    if user:
+        args.append('/N' + user)
+    if password:
+        args.append('/P' + password)
+    args.extend(str(a) for a in extra_args or [])
+    if noninteractive_startup and not any(n == 'disablestartupdialogs' for n, _ in _launch_config.scan(extra_args)):
+        args.append('/DisableStartupDialogs')
+    if helper_path:
+        args += ['/Execute', helper_path]
+    return args
+
+
 @_action('tc_session')
 @_redacted_launch
 def tc_launch_client(base: str, port: int = None, server: bool = False, user: str = None,
@@ -1769,20 +1795,20 @@ def tc_launch_client(base: str, port: int = None, server: bool = False, user: st
     version_source='detected' if actual_version and version==actual_version else 'declared' if version else 'default_hint'
     if port is None:
         port = _connections.free_port()
-    helper_path = _code_execution.launch_path(_state.get('_code_epf'), python_api=_execution.get() is not None)
-    if helper_path and any(str(a).lower().startswith('/execute') for a in (extra_args or [])):
+    try:
+        helper = _code_execution.launch_config(_state.get('_code_epf'), _state.get('_code_processor'), python_api=_execution.get() is not None)
+    except _code_execution.Failure as exc:
+        return dict(exc.result)
+    helper_path = helper['path'] if helper and helper.get('mode') == 'epf' else None
+    processor = helper['processor'] if helper and helper.get('mode') == 'processor' else None
+    has_execute = any(str(a).lower().startswith('/execute') for a in (extra_args or []))
+    if helper_path and has_execute:
         return {'ok': False, 'code': 'conflicting_execute_argument',
                 'error': 'The configured Testpilot processing already uses /Execute.'}
-    args = [exe, 'ENTERPRISE', spec.argument, '/TESTCLIENT', '-TPort' + str(port), '/DisableStartupMessages']
-    if user:
-        args.append('/N' + user)
-    if password:
-        args.append('/P' + password)
-    args.extend(str(a) for a in extra_args or [])
-    if noninteractive_startup and not any(n == 'disablestartupdialogs' for n, _ in _launch_config.scan(extra_args)):
-        args.append('/DisableStartupDialogs')
-    if helper_path:
-        args += ['/Execute', helper_path]
+    if processor and has_execute:
+        return {'ok': False, 'code': 'conflicting_execute_argument',
+                'error': 'The embedded Testpilot processing (code_processor) does not use /Execute; remove /Execute from extra_args.'}
+    args = _build_launch_args(exe, spec, port, user, password, extra_args, noninteractive_startup, helper_path)
     flags = getattr(subprocess, 'DETACHED_PROCESS', 0) | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
     deadline = time.monotonic() + max(1, wait)
     _state['_startup_stage'] = 'process_start'
@@ -1803,7 +1829,7 @@ def tc_launch_client(base: str, port: int = None, server: bool = False, user: st
                                             desktop, deadline, _launch_config.REDACTOR.get())
     _state.update(_startup_capture=capture, desktop=desktop, launched_port=port, _launch_version=version,
                   _launch_version_source=version_source,
-                  _code_launch_path=helper_path)
+                  _code_launch_path=helper_path, _code_launch_processor=processor)
     if _exe_version(os.path.realpath(exe)):
         _state['_launch_native_path'] = os.path.realpath(exe)
     args += capture.platform_args()
@@ -1938,6 +1964,15 @@ def tc_launch_client(base: str, port: int = None, server: bool = False, user: st
             except (OSError, RuntimeError) as exc:
                 return _finish_client_launch(dict(out, ok=False, code='helper_startup_failed',
                     error=_startup_diagnostics.safe_error(exc)))
+        elif processor:
+            try:
+                _code_execution.prepare_processor(sys.modules[__name__], client, processor, deadline)
+                out['execution_ready'] = True
+            except _code_execution.Failure as exc:
+                return _finish_client_launch({**out, **exc.result})
+            except (OSError, RuntimeError) as exc:
+                return _finish_client_launch(dict(out, ok=False, code='helper_startup_failed',
+                    error='The embedded TestPilot helper startup failed (marker /CTestPilot): ' + _startup_diagnostics.safe_error(exc)))
         elif _execution.get() is None and _connection_readiness.supported(sys.modules[__name__], client):
             # Preserve normal MCP discovery, but after readiness and within the
             # same deadline. Python clients without a helper need no full scan.
@@ -2122,6 +2157,7 @@ def tc_stop_client(graceful_timeout: float = 15) -> dict:
     _state.pop('_html_inspector_port', None)
     _state.pop('launched_port', None)
     _state.pop('_code_launch_path', None)
+    _state.pop('_code_launch_processor', None)
     for name in ('_startup_stage', '_launch_version', '_launch_version_source', '_launch_identity', '_launch_native_path', '_real_peer',
                  '_launch_environment_base', '_attached_launch_peer'):
         _state.pop(name, None)
@@ -11231,6 +11267,7 @@ def _dispatch_action(acts, group, kw):
     connection = None
     profile = None
     helper_epf = None
+    code_processor = None
     client_files_dir = None
     password_token = None
     launch_redactor_token = None
@@ -11267,7 +11304,7 @@ def _dispatch_action(acts, group, kw):
         if name in ('connect', 'launch_client', 'list_connections', 'list_profiles', 'list_shortcuts') or (
                 name == 'disconnect' and kw.get('force') is True):
             # The processing path is a launch setting consumed below, not a handler argument.
-            arguments = ({k: v for k, v in kw.items() if k != 'code_epf'}
+            arguments = ({k: v for k, v in kw.items() if k not in ('code_epf', 'code_processor')}
                          if name in ('connect', 'launch_client') else kw)
             argument_error = _action_argument_error(acts[name], arguments)
             if argument_error:
@@ -11292,10 +11329,11 @@ def _dispatch_action(acts, group, kw):
             return _dispatch_connected_action(acts, group, kw)
         if name in ('connect', 'launch_client'):
             args = {k: v for k, v in kw.items() if k != 'action' and v is not None}
-            if 'code_epf' in args and (_execution.get() is None or name != 'launch_client'):
-                raise _profiles.ProfileError('profile_only_setting', 'The processing path is set in the server settings or a launch profile.')
+            if ('code_epf' in args or 'code_processor' in args) and (_execution.get() is None or name != 'launch_client'):
+                raise _profiles.ProfileError('profile_only_setting', 'The processing path or embedded processor is set in the server settings or a launch profile.')
             args, profile = _profiles.resolve(name, args)
             helper_epf = args.pop('code_epf', None)
+            code_processor = args.pop('code_processor', None)
             client_files_dir = args.pop('client_files_dir', None)
             kw = {'action': name, **args}
             if profile is not None:
@@ -11352,6 +11390,7 @@ def _dispatch_action(acts, group, kw):
                     return _deliver(dict(ok=False,code='connection_changed',error='The scenario connection changed before execution.',executed=0,played=0))
             if name == 'launch_client':
                 _state['_code_epf'] = helper_epf
+                _state['_code_processor'] = code_processor
             elif name == 'connect' and (capture := _state.get('_startup_capture')) is not None and capture.mask is not None:
                 launch_redactor_token = _launch_config.REDACTOR.set(capture.mask)
             previous_profile = _state.get('profile')

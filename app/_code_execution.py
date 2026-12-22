@@ -19,6 +19,43 @@ FORM_NAMES = frozenset({FORM_NAME, 'ExternalDataProcessor.Testpilot.Form.Helper'
 PICKER_FORM_NAMES = frozenset({'ВнешняяОбработка.Testpilot.Форма.FilePicker', 'ExternalDataProcessor.Testpilot.Form.FilePicker'})
 PROTOCOL = 1
 _STARTUP_MESSAGE_FORMS = frozenset({'MessageBox', 'MessageBox85'})
+_PROCESSOR_HELPER_NAMES = set()
+_PROCESSOR_PICKER_NAMES = set()
+
+
+def processor_form_names(processor):
+    """Derive the Russian and English service-form names for an embedded processing."""
+    if not isinstance(processor, str) or '\0' in processor or not processor.strip():
+        raise ValueError('code_processor must be a nonempty full metadata name, for example Обработка.ЮТТестПилот.')
+    value = processor.strip()
+    match = re.fullmatch(r'(?:Обработка|DataProcessor)\.([^\W\d]\w*)', value, re.IGNORECASE)
+    if match is None:
+        raise ValueError('code_processor must be a full metadata name like Обработка.ЮТТестПилот.')
+    name = match.group(1)
+    helper = frozenset({f'Обработка.{name}.Форма.Helper', f'DataProcessor.{name}.Form.Helper'})
+    picker = frozenset({f'Обработка.{name}.Форма.FilePicker', f'DataProcessor.{name}.Form.FilePicker'})
+    return helper, picker
+
+
+def register_processor(processor):
+    helper, picker = processor_form_names(processor)
+    _PROCESSOR_HELPER_NAMES.update(helper)
+    _PROCESSOR_PICKER_NAMES.update(picker)
+    return processor.strip()
+
+
+def clear_processors():
+    _PROCESSOR_HELPER_NAMES.clear()
+    _PROCESSOR_PICKER_NAMES.clear()
+
+
+def form_names():
+    return FORM_NAMES | frozenset(_PROCESSOR_HELPER_NAMES)
+
+
+def picker_form_names():
+    return PICKER_FORM_NAMES | frozenset(_PROCESSOR_PICKER_NAMES)
+
 DEFAULT_FORBIDDEN = '''Удалить Delete Записать Write
 УстановитьПривилегированныйРежим SetPrivilegedMode
 ПодключитьВнешнююКомпоненту AttachAddIn УстановитьВнешнююКомпоненту InstallAddIn
@@ -213,7 +250,7 @@ def filter_objects(client, objects):
     for obj in objects:
         if obj.get('class') == 'ManagedForm' and obj.get('form_name') and obj.get('key'):
             vars(client).setdefault('_service_checked_windows', set()).add(obj['key'].split('.ManagedForm[', 1)[0])
-        if obj.get('form_name') in FORM_NAMES | PICKER_FORM_NAMES and obj.get('key'):
+        if obj.get('form_name') in form_names() | picker_form_names() and obj.get('key'):
             roots.add(obj['key'].split('.ManagedForm[', 1)[0])
     if _internal.get() is client:
         return objects
@@ -237,18 +274,38 @@ def check_screenshot(client):
         guard(client, G.GET_ACTIVE_WINDOW, keys[0])
 
 
-def launch_path(override=None, *, python_api=False):
+def launch_config(epf_override=None, processor_override=None, *, python_api=False):
+    """Choose the configured Testpilot source: external EPF or embedded processing."""
     if not python_api and not SETTINGS.enabled:
         return None
-    value = override if override is not None else SETTINGS.epf
-    if not value:
+    processor = processor_override.strip() if isinstance(processor_override, str) else processor_override
+    if processor is not None and not isinstance(processor, str):
+        raise Failure('invalid_code_processor', 'code_processor must be a full metadata name like Обработка.ЮТТестПилот.')
+    if processor == '':
+        processor = None
+    epf = epf_override if epf_override is not None else ('' if processor_override is not None else SETTINGS.epf)
+    if processor and epf:
+        raise Failure('conflicting_code_source', 'Use either code_epf or code_processor, not both.')
+    if processor:
+        try:
+            helper_forms, picker_forms = processor_form_names(processor)
+        except ValueError as exc:
+            raise Failure('invalid_code_processor', str(exc)) from None
+        register_processor(processor)
+        return dict(mode='processor', processor=processor, helper_forms=helper_forms, picker_forms=picker_forms)
+    if not epf:
         if python_api:
             return None
-        raise Failure('execution_not_configured', 'Configure the path to Testpilot.epf before launching the client.')
-    path = Path(value).expanduser().absolute()
+        raise Failure('execution_not_configured', 'Configure the path to Testpilot.epf or code_processor before launching the client.')
+    path = Path(epf).expanduser().absolute()
     if not path.is_file() or path.suffix.lower() != '.epf':
         raise Failure('execution_not_configured', 'The configured Testpilot.epf file is unavailable.')
-    return str(path)
+    return dict(mode='epf', path=str(path))
+
+
+def launch_path(override=None, *, python_api=False, processor=None):
+    config = launch_config(override, processor, python_api=python_api)
+    return config['path'] if config and config.get('mode') == 'epf' else None
 
 
 def _configured_warning(message, path):
@@ -313,7 +370,7 @@ def _check_discovery(client, stamp, expected=_UNCHECKED):
 def observe_service(R, client, objects, *, transport=None):
     """Reconcile the cached helper with one complete, unfiltered application tree."""
     stamp = _html_response.transport_stamp(client) if transport is None else transport
-    forms = [o for o in objects if o.get('form_name') in FORM_NAMES]
+    forms = [o for o in objects if o.get('form_name') in form_names()]
     with _service_cache_lock(client):
         _check_discovery(client,stamp)
         cached = vars(client).get('_testpilot_service')
@@ -362,7 +419,7 @@ def _discover(R, client, transport, *, startup=False, objects=None):
                 if form.get('form_name') in _STARTUP_MESSAGE_FORMS:
                     # Read the startup question before trying fields behind its modal window.
                     return None, objects
-        forms = [o for o in objects if o.get('form_name') in FORM_NAMES]
+        forms = [o for o in objects if o.get('form_name') in form_names()]
         if not forms:
             with _service_cache_lock(client):
                 _check_discovery(client,transport,previous)
@@ -545,6 +602,71 @@ def prepare(R, client, path, deadline):
                         raise Failure('helper_startup_blocked', 'A startup dialog requires attention.', dialog=message)
             time.sleep(min(.2, max(0, deadline - time.monotonic())))
         raise Failure('helper_not_ready', 'Testpilot.epf did not become ready before the startup deadline. Check external-processing permissions and startup dialogs.',
+                      **({'last_error': last_error} if last_error else {}))
+    finally:
+        client._io_deadline = old_deadline
+
+
+def _activate_work_window(R, client, objects, processor, deadline):
+    active = R._window(client)
+    if active.get('key') and not protected(client, active['key']):
+        return
+    work = [o for o in objects if o.get('class') in ('ManagedForm', 'MainFrame')
+            and not protected(client, o.get('key'))]
+    if not work:
+        raise Failure('helper_startup_blocked',
+                      f'No application window is available outside the TestPilot Helper form (marker /CTestPilot, code_processor={processor}).')
+    target = next((o for o in work if o.get('class') == 'ManagedForm'), work[0])
+    while time.monotonic() < deadline:
+        try:
+            for kind in ('action', 'commit'):
+                _checked(client.send_cmd(G.ACTIVATE, target['key'], kind=kind,
+                                        handle=target.get('handle') if target.get('class') == 'ManagedForm' else None))
+        except tc1c.OperationError as exc:
+            if exc.status not in (7, 9, 11, 15):
+                raise
+            time.sleep(min(.2, max(0, deadline - time.monotonic())))
+            continue
+        active = R._window(client)
+        if not active.get('key'):
+            time.sleep(min(.2, max(0, deadline - time.monotonic())))
+            continue
+        if active.get('key') and protected(client, active['key']):
+            if not any(o.get('class') == 'MainFrame' for o in work):
+                raise Failure('helper_startup_blocked',
+                              'Could not activate a work window outside the TestPilot Helper form (marker /CTestPilot).')
+        return
+    raise Failure('helper_startup_blocked',
+                  'Could not activate a work window outside the TestPilot Helper form (marker /CTestPilot).')
+
+
+def prepare_processor(R, client, processor, deadline):
+    """Wait for the Helper form opened by the extension and expose a work window."""
+    old_deadline = getattr(client, '_io_deadline', None)
+    client._io_deadline = deadline
+    last_error = None
+    try:
+        while time.monotonic() < deadline:
+            with internal(client):
+                try:
+                    service, objects = discover(R, client, startup=True)
+                except Failure as exc:
+                    if exc.result['code'] not in ('target_not_interactive', 'invalid_element_state', 'client_busy', 'target_unavailable'):
+                        raise
+                    last_error = exc.result
+                    time.sleep(min(.2, max(0, deadline - time.monotonic())))
+                    continue
+                except (RuntimeError, TimeoutError) as exc:
+                    last_error = {'error': str(exc)}
+                    time.sleep(min(.2, max(0, deadline - time.monotonic())))
+                    continue
+                if service:
+                    _activate_work_window(R, client, objects, processor, deadline)
+                    return
+            time.sleep(min(.2, max(0, deadline - time.monotonic())))
+        raise Failure('helper_not_ready',
+                      'The embedded TestPilot Helper form did not become ready before the startup deadline. '
+                      'Check that the yaxunit extension with subsystem TestPilot is installed and the client was launched with /CTestPilot.',
                       **({'last_error': last_error} if last_error else {}))
     finally:
         client._io_deadline = old_deadline
